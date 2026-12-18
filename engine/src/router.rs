@@ -1,0 +1,2425 @@
+//! Obstacle-aware edge router for 90° Orthogonal Step and Smooth Curved modes.
+//!
+//! Guarantees:
+//! - Sorted port distribution along node faces (zero stacked stubs)
+//! - Direction-preserving collinear simplification (zero 180° foldback through own nodes)
+//! - Corridor-filtered Hanan-grid bend-penalized A* with exact stub preservation,
+//!   header avoidance, and safe cluster-based parallel bus nudging
+//! - Canonical-normal opposing curved separation, outward-clamped cubic handles,
+//!   and smooth C1 spline fallback over obstacle-free A* when dense clusters block single arches
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use crate::ir::{FlowAxis, GraphIR, LayoutConfig, Rect, RoutingMode};
+use crate::layout::LayoutState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Right = 0,
+    Left = 1,
+    Bottom = 2,
+    Top = 3,
+}
+
+impl Side {
+    #[inline]
+    pub fn normal(self) -> (f32, f32) {
+        match self {
+            Side::Right => (1.0, 0.0),
+            Side::Left => (-1.0, 0.0),
+            Side::Bottom => (0.0, 1.0),
+            Side::Top => (0.0, -1.0),
+        }
+    }
+
+    #[inline]
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Side::Left | Side::Right)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutedEdge {
+    pub edge_idx: usize,
+    pub s_side: Side,
+    pub t_side: Side,
+    /// True = 90° orthogonal rounded polyline; False = smooth cubic spline chain
+    pub is_ortho: bool,
+    /// Render control points:
+    /// - Ortho: corner vertices `[p0, p1, ..., pn]`
+    /// - Curved: cubic chain `[p0, c1, c2, p3, ...]` (length = 1 + 3*k)
+    pub control_pts: Vec<(f32, f32)>,
+    /// Arc-length sampled polyline (used for label search & geometric invariant tests)
+    pub samples: Vec<(f32, f32)>,
+    pub cum_len: Vec<f32>,
+    pub total_len: f32,
+    pub bounds: Rect,
+    pub start_angle: f32,
+    pub end_angle: f32,
+}
+
+impl RoutedEdge {
+    /// Sample point and unit tangent at normalized arc-length `t in [0, 1]`.
+    pub fn sample_at(&self, t: f32) -> ((f32, f32), (f32, f32)) {
+        if self.samples.len() < 2 || self.total_len <= 1e-4 {
+            let p = self.samples.first().copied().unwrap_or((0.0, 0.0));
+            return (p, (1.0, 0.0));
+        }
+        let target = t.clamp(0.0, 1.0) * self.total_len;
+        let idx = match self
+            .cum_len
+            .binary_search_by(|v| v.partial_cmp(&target).unwrap_or(Ordering::Equal))
+        {
+            Ok(i) => i.min(self.samples.len() - 2),
+            Err(i) => i.saturating_sub(1).min(self.samples.len() - 2),
+        };
+        let l0 = self.cum_len[idx];
+        let l1 = self.cum_len[idx + 1];
+        let seg_len = (l1 - l0).max(1e-4);
+        let frac = ((target - l0) / seg_len).clamp(0.0, 1.0);
+        let a = self.samples[idx];
+        let b = self.samples[idx + 1];
+        let px = a.0 + (b.0 - a.0) * frac;
+        let py = a.1 + (b.1 - a.1) * frac;
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let d = (dx * dx + dy * dy).sqrt().max(1e-4);
+        ((px, py), (dx / d, dy / d))
+    }
+
+    /// Find closest sample point on this edge to `(x, y)` (for short, truthful label leaders).
+    pub fn nearest_point(&self, x: f32, y: f32) -> (f32, f32) {
+        let mut best = self.samples.first().copied().unwrap_or((x, y));
+        let mut best_d2 = f32::INFINITY;
+        for w in self.samples.windows(2) {
+            let ax = w[0].0;
+            let ay = w[0].1;
+            let abx = w[1].0 - ax;
+            let aby = w[1].1 - ay;
+            let len2 = abx * abx + aby * aby;
+            let t = if len2 > 1e-5 {
+                (((x - ax) * abx + (y - ay) * aby) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = ax + abx * t;
+            let py = ay + aby * t;
+            let d2 = (x - px) * (x - px) + (y - py) * (y - py);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = (px, py);
+            }
+        }
+        best
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoutingMemory {
+    edge_count: usize,
+    node_count: usize,
+    sides: Vec<Option<(Side, Side)>>,
+    order: Vec<usize>,
+    ortho_pts: Vec<Vec<(f32, f32)>>,
+    ortho_used_fast: Vec<Option<bool>>,
+    curve_off: Vec<Option<(f32, bool)>>,
+    curve_sign: Vec<f32>,
+    face_orders: Vec<[Vec<usize>; 4]>,
+}
+
+impl RoutingMemory {
+    pub fn clear(&mut self) {
+        self.edge_count = 0;
+        self.node_count = 0;
+        self.sides.clear();
+        self.order.clear();
+        self.ortho_pts.clear();
+        self.ortho_used_fast.clear();
+        self.curve_off.clear();
+        self.curve_sign.clear();
+        self.face_orders.clear();
+    }
+
+    fn ensure_dims(&mut self, n: usize, m: usize) {
+        if self.edge_count != m || self.node_count != n {
+            self.clear();
+            self.edge_count = m;
+            self.node_count = n;
+            self.sides.resize(m, None);
+            self.order = (0..m).collect();
+            self.ortho_pts.resize(m, Vec::new());
+            self.ortho_used_fast.resize(m, None);
+            self.curve_off.resize(m, None);
+            self.curve_sign.resize(m, 0.0);
+            self.face_orders = vec![[Vec::new(), Vec::new(), Vec::new(), Vec::new()]; n];
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SegRecord {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    horiz: bool,
+}
+
+pub fn route_all_edges(
+    graph: &GraphIR,
+    layout: &LayoutState,
+    cfg: &LayoutConfig,
+    mem: &mut RoutingMemory,
+) -> Vec<RoutedEdge> {
+    let m = graph.edges.len();
+    if m == 0 {
+        mem.clear();
+        return Vec::new();
+    }
+
+    let n = graph.leaves.len();
+    mem.ensure_dims(n, m);
+
+    let node_rects: Vec<Rect> = (0..n).map(|i| layout.node_rect(i)).collect();
+    let padded_nodes: Vec<Rect> = node_rects.iter().map(|r| r.expand(11.0, 11.0)).collect();
+    let fast_nodes_tight: Vec<Rect> = node_rects.iter().map(|r| r.expand(8.5, 8.5)).collect();
+    let fast_nodes_loose: Vec<Rect> = node_rects.iter().map(|r| r.expand(13.5, 13.5)).collect();
+    let astar_tight_nodes: Vec<Rect> = node_rects.iter().map(|r| r.expand(2.0, 2.0)).collect();
+    let header_tight: Vec<Rect> = layout
+        .group_headers
+        .iter()
+        .map(|h| if h.width() > 0.0 { h.expand(-1.5, -1.5) } else { *h })
+        .collect();
+    let header_loose: Vec<Rect> = layout
+        .group_headers
+        .iter()
+        .map(|h| if h.width() > 0.0 { h.expand(4.0, 4.0) } else { *h })
+        .collect();
+
+    let mut g_min_x = f32::INFINITY;
+    let mut g_max_x = f32::NEG_INFINITY;
+    let mut g_min_y = f32::INFINITY;
+    let mut g_max_y = f32::NEG_INFINITY;
+    for r in &node_rects {
+        g_min_x = g_min_x.min(r.min_x);
+        g_max_x = g_max_x.max(r.max_x);
+        g_min_y = g_min_y.min(r.min_y);
+        g_max_y = g_max_y.max(r.max_y);
+    }
+    for gb in &layout.group_boxes {
+        if gb.width() > 0.0 {
+            g_min_x = g_min_x.min(gb.min_x);
+            g_max_x = g_max_x.max(gb.max_x);
+            g_min_y = g_min_y.min(gb.min_y);
+            g_max_y = g_max_y.max(gb.max_y);
+        }
+    }
+    let global_bounds = Rect::new(g_min_x, g_min_y, g_max_x, g_max_y);
+
+    // First count pair multiplicity so opposing/parallel edges share canonical opposite faces
+    let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut pair_idx = vec![0usize; m];
+    for (ei, e) in graph.edges.iter().enumerate() {
+        let key = (e.from.min(e.to), e.from.max(e.to));
+        let cnt = pair_counts.entry(key).or_insert(0);
+        pair_idx[ei] = *cnt;
+        *cnt += 1;
+    }
+
+    // 1. Choose clean exit/entry sides with continuous clearance scoring & temporal hysteresis
+    let mut edge_sides: Vec<(Side, Side, bool)> = Vec::with_capacity(m);
+    let mut residual_rank = vec![0usize; m];
+    let mut left_res_cnt = 0usize;
+    let mut right_res_cnt = 0usize;
+
+    for (ei, e) in graph.edges.iter().enumerate() {
+        let key = (e.from.min(e.to), e.from.max(e.to));
+        let multi = pair_counts[&key];
+        let prev_edge_sides = mem.sides[ei];
+        let (s_side, t_side) = if multi > 1 && !e.is_residual && e.from != e.to {
+            let canonical_prev = if e.from == key.0 {
+                prev_edge_sides
+            } else {
+                prev_edge_sides.map(|(ps, pt)| (pt, ps))
+            };
+            let (ca, cb) = choose_sides(
+                key.0,
+                key.1,
+                false,
+                cfg.flow_axis,
+                &node_rects,
+                &layout.group_headers,
+                global_bounds,
+                canonical_prev,
+            );
+            if e.from == key.0 { (ca, cb) } else { (cb, ca) }
+        } else {
+            choose_sides(
+                e.from,
+                e.to,
+                e.is_residual,
+                cfg.flow_axis,
+                &node_rects,
+                &layout.group_headers,
+                global_bounds,
+                prev_edge_sides,
+            )
+        };
+        mem.sides[ei] = Some((s_side, t_side));
+        if e.is_residual {
+            if matches!(s_side, Side::Left | Side::Top) {
+                residual_rank[ei] = left_res_cnt;
+                left_res_cnt += 1;
+            } else {
+                residual_rank[ei] = right_res_cnt;
+                right_res_cnt += 1;
+            }
+        }
+        edge_sides.push((s_side, t_side, e.is_residual));
+    }
+
+    // 2. Spread ports cleanly along each node face, sorted by partner coordinate with slot hysteresis
+    let mut face_slots: Vec<[Vec<(usize, bool, f32)>; 4]> =
+        vec![[Vec::new(), Vec::new(), Vec::new(), Vec::new()]; n];
+    for (ei, e) in graph.edges.iter().enumerate() {
+        let (ss, ts, _) = edge_sides[ei];
+        let su = node_rects[e.from];
+        let tv = node_rects[e.to];
+        let s_key = if ss.is_horizontal() { tv.cy() } else { tv.cx() };
+        let t_key = if ts.is_horizontal() { su.cy() } else { su.cx() };
+        face_slots[e.from][ss as usize].push((ei, true, s_key));
+        face_slots[e.to][ts as usize].push((ei, false, t_key));
+    }
+
+    let mut start_ports = vec![(0.0f32, 0.0f32); m];
+    let mut end_ports = vec![(0.0f32, 0.0f32); m];
+    let mut start_stub_len = vec![18.0f32; m];
+    let mut end_stub_len = vec![18.0f32; m];
+
+    for ni in 0..n {
+        let r = node_rects[ni];
+        for side_i in 0..4 {
+            let slots = &mut face_slots[ni][side_i];
+            if slots.is_empty() {
+                mem.face_orders[ni][side_i].clear();
+                continue;
+            }
+            stabilize_face_slots(slots, &mem.face_orders[ni][side_i], 14.0);
+            mem.face_orders[ni][side_i].clear();
+            for &(ei, _, _) in slots.iter() {
+                mem.face_orders[ni][side_i].push(ei);
+            }
+
+            let count = slots.len();
+            let span = if count <= 1 {
+                0.0
+            } else if count >= 5 {
+                0.80
+            } else {
+                0.68f32.min(0.28 * (count - 1) as f32)
+            };
+            for (rank, &(ei, is_src, _)) in slots.iter().enumerate() {
+                let frac = if count == 1 {
+                    0.0
+                } else {
+                    -span * 0.5 + span * (rank as f32 / (count - 1) as f32)
+                };
+                // Stagger stub lengths subtly from center outward so parallel exits fan cleanly
+                let center_dist = (rank as f32 - (count - 1) as f32 * 0.5).abs();
+                let stub = 16.0 + center_dist * 4.0;
+                let pt = match side_i {
+                    0 => (r.max_x, r.cy() + frac * r.height()), // Right
+                    1 => (r.min_x, r.cy() + frac * r.height()), // Left
+                    2 => (r.cx() + frac * r.width(), r.max_y),  // Bottom
+                    _ => (r.cx() + frac * r.width(), r.min_y),  // Top
+                };
+                if is_src {
+                    start_ports[ei] = pt;
+                    start_stub_len[ei] = stub;
+                } else {
+                    end_ports[ei] = pt;
+                    end_stub_len[ei] = stub;
+                }
+            }
+        }
+    }
+
+    // 3. Route short edges first, long cross-zone edges second (with hysteresis so equal-length edges never swap)
+    let chord_lens: Vec<f32> = (0..m)
+        .map(|ei| dist2(start_ports[ei], end_ports[ei]).sqrt())
+        .collect();
+    let mut order: Vec<usize> = (0..m).collect();
+    stabilize_index_order(&mut order, &chord_lens, &mem.order, 24.0);
+    mem.order = order.clone();
+
+    let mut routed: Vec<Option<RoutedEdge>> = vec![None; m];
+    let mut used_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
+
+    for ei in order {
+        let e = &graph.edges[ei];
+        let (s_side, t_side, residual) = edge_sides[ei];
+        let sp = start_ports[ei];
+        let tp = end_ports[ei];
+        let key = (e.from.min(e.to), e.from.max(e.to));
+        let multi = pair_counts[&key];
+        let pidx = pair_idx[ei];
+
+        let re = match cfg.routing {
+            RoutingMode::Orthogonal => {
+                let fast_nodes = match mem.ortho_used_fast[ei] {
+                    Some(true) => &fast_nodes_tight,
+                    Some(false) => &fast_nodes_loose,
+                    None => &padded_nodes,
+                };
+                let header_checks = match mem.ortho_used_fast[ei] {
+                    Some(true) => &header_tight,
+                    Some(false) => &header_loose,
+                    None => &layout.group_headers,
+                };
+                let (re, used_fast) = route_orthogonal_edge(
+                    ei,
+                    e.from,
+                    e.to,
+                    sp,
+                    tp,
+                    s_side,
+                    t_side,
+                    start_stub_len[ei],
+                    end_stub_len[ei],
+                    residual,
+                    residual_rank[ei],
+                    &node_rects,
+                    &padded_nodes,
+                    fast_nodes,
+                    &astar_tight_nodes,
+                    &layout.group_boxes,
+                    &layout.group_headers,
+                    header_checks,
+                    global_bounds,
+                    &mut used_segs,
+                    &mem.ortho_pts[ei],
+                );
+                mem.ortho_pts[ei] = re.control_pts.clone();
+                mem.ortho_used_fast[ei] = Some(used_fast);
+                re
+            }
+            RoutingMode::Curved => {
+                let arch_nodes = match mem.curve_off[ei] {
+                    Some((_, true)) => &fast_nodes_tight,
+                    Some((_, false)) => &fast_nodes_loose,
+                    None => &padded_nodes,
+                };
+                let (re, chosen_off, used_arch, astar_pts) = route_curved_edge(
+                    ei,
+                    e.from,
+                    e.to,
+                    sp,
+                    tp,
+                    s_side,
+                    t_side,
+                    start_stub_len[ei],
+                    end_stub_len[ei],
+                    residual,
+                    residual_rank[ei],
+                    pidx,
+                    multi,
+                    &node_rects,
+                    &padded_nodes,
+                    arch_nodes,
+                    &fast_nodes_loose,
+                    &astar_tight_nodes,
+                    &layout.group_boxes,
+                    &layout.group_headers,
+                    global_bounds,
+                    &mut used_segs,
+                    mem.curve_off[ei],
+                    mem.curve_sign[ei],
+                    &mem.ortho_pts[ei],
+                );
+                mem.curve_off[ei] = Some((chosen_off, used_arch));
+                if used_arch && chosen_off.abs() > 6.0 {
+                    mem.curve_sign[ei] = chosen_off.signum();
+                } else if !used_arch && !re.samples.is_empty() {
+                    let (ca, cb) = if e.from < e.to { (sp, tp) } else { (tp, sp) };
+                    let cdx = cb.0 - ca.0;
+                    let cdy = cb.1 - ca.1;
+                    let (mid, _) = re.sample_at(0.5);
+                    let cross = (mid.0 - ca.0) * cdy - (mid.1 - ca.1) * cdx;
+                    // Sign along canonical normal (-cdy, cdx) is dot((mid - ca), (-cdy, cdx)) = -cross
+                    if cross.abs() > 1e-2 {
+                        mem.curve_sign[ei] = if -cross >= 0.0 { 1.0 } else { -1.0 };
+                    }
+                }
+                if let Some(pts) = astar_pts {
+                    mem.ortho_pts[ei] = pts;
+                } else if used_arch && !re.samples.is_empty() {
+                    // Seed an orthogonal corridor guide at the current arch apex so falling back to A*
+                    // stays on the same side of intermediate obstacles instead of flipping 180px across!
+                    let (mid, _) = re.sample_at(0.5);
+                    mem.ortho_pts[ei] = if (tp.0 - sp.0).abs() >= (tp.1 - sp.1).abs() {
+                        vec![sp, (sp.0, mid.1), (tp.0, mid.1), tp]
+                    } else {
+                        vec![sp, (mid.0, sp.1), (mid.0, tp.1), tp]
+                    };
+                } else {
+                    mem.ortho_pts[ei].clear();
+                }
+                re
+            }
+        };
+        routed[ei] = Some(re);
+    }
+
+    let mut out: Vec<RoutedEdge> = routed.into_iter().map(|r| r.unwrap()).collect();
+
+    // 4. Smooth cluster-based parallel bus nudging for Orthogonal mode (zero boundary snap!)
+    if cfg.routing == RoutingMode::Orthogonal {
+        nudge_parallel_ortho_clusters(
+            &mut out,
+            &graph.edges,
+            &edge_sides,
+            &node_rects,
+            &padded_nodes,
+            &layout.group_headers,
+        );
+    }
+
+    out
+}
+
+/// Stabilize index order with a hysteresis band around previous ordering so tied/close keys never flip.
+pub fn stabilize_index_order(
+    items: &mut Vec<usize>,
+    keys: &[f32],
+    prev_order: &[usize],
+    hysteresis: f32,
+) {
+    if items.len() <= 1 {
+        return;
+    }
+    items.sort_by(|&a, &b| {
+        keys[a]
+            .partial_cmp(&keys[b])
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    if prev_order.is_empty() {
+        return;
+    }
+    let mut cont: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+    let mut newcomers: Vec<usize> = Vec::with_capacity(items.len());
+    for &id in items.iter() {
+        if let Some(pos) = prev_order.iter().position(|&x| x == id) {
+            cont.push((pos, id));
+        } else {
+            newcomers.push(id);
+        }
+    }
+    if cont.is_empty() {
+        return;
+    }
+    cont.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut cont_ids: Vec<usize> = cont.into_iter().map(|(_, id)| id).collect();
+    let mut swapped = true;
+    while swapped {
+        swapped = false;
+        for i in 0..(cont_ids.len() - 1) {
+            if keys[cont_ids[i]] > keys[cont_ids[i + 1]] + hysteresis {
+                cont_ids.swap(i, i + 1);
+                swapped = true;
+            }
+        }
+    }
+    let mut merged = Vec::with_capacity(items.len());
+    let mut ni = 0usize;
+    for cid in cont_ids {
+        while ni < newcomers.len() && keys[newcomers[ni]] < keys[cid] {
+            merged.push(newcomers[ni]);
+            ni += 1;
+        }
+        merged.push(cid);
+    }
+    while ni < newcomers.len() {
+        merged.push(newcomers[ni]);
+        ni += 1;
+    }
+    *items = merged;
+}
+
+fn stabilize_face_slots(
+    slots: &mut Vec<(usize, bool, f32)>,
+    prev_order: &[usize],
+    hysteresis: f32,
+) {
+    if slots.len() <= 1 {
+        return;
+    }
+    slots.sort_by(|a, b| {
+        a.2.partial_cmp(&b.2)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if prev_order.is_empty() {
+        return;
+    }
+    let mut cont: Vec<(usize, (usize, bool, f32))> = Vec::with_capacity(slots.len());
+    let mut newcomers: Vec<(usize, bool, f32)> = Vec::with_capacity(slots.len());
+    for &slot in slots.iter() {
+        if let Some(pos) = prev_order.iter().position(|&x| x == slot.0) {
+            cont.push((pos, slot));
+        } else {
+            newcomers.push(slot);
+        }
+    }
+    if cont.is_empty() {
+        return;
+    }
+    cont.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut cont_slots: Vec<(usize, bool, f32)> = cont.into_iter().map(|(_, s)| s).collect();
+    let mut swapped = true;
+    while swapped {
+        swapped = false;
+        for i in 0..(cont_slots.len() - 1) {
+            if cont_slots[i].2 > cont_slots[i + 1].2 + hysteresis {
+                cont_slots.swap(i, i + 1);
+                swapped = true;
+            }
+        }
+    }
+    let mut merged = Vec::with_capacity(slots.len());
+    let mut ni = 0usize;
+    for c in cont_slots {
+        while ni < newcomers.len() && newcomers[ni].2 < c.2 {
+            merged.push(newcomers[ni]);
+            ni += 1;
+        }
+        merged.push(c);
+    }
+    while ni < newcomers.len() {
+        merged.push(newcomers[ni]);
+        ni += 1;
+    }
+    *slots = merged;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_sides(
+    u: usize,
+    v: usize,
+    residual: bool,
+    flow_axis: FlowAxis,
+    node_rects: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+    prev_sides: Option<(Side, Side)>,
+) -> (Side, Side) {
+    let ru = node_rects[u];
+    let rv = node_rects[v];
+    if residual {
+        if flow_axis == FlowAxis::LeftToRight {
+            let mid_y = (ru.cy() + rv.cy()) * 0.5;
+            let use_top = match prev_sides.map(|(ps, _)| ps == Side::Top) {
+                Some(true) => mid_y < global_bounds.cy() + 28.0,
+                Some(false) => mid_y < global_bounds.cy() - 28.0,
+                None => mid_y < global_bounds.cy(),
+            };
+            let out_side = if use_top { Side::Top } else { Side::Bottom };
+            return (out_side, out_side);
+        }
+        let mid_x = (ru.cx() + rv.cx()) * 0.5;
+        let use_left = match prev_sides.map(|(ps, _)| ps == Side::Left) {
+            Some(true) => mid_x < global_bounds.cx() + 28.0,
+            Some(false) => mid_x < global_bounds.cx() - 28.0,
+            None => mid_x < global_bounds.cx(),
+        };
+        let out_side = if use_left { Side::Left } else { Side::Right };
+        return (out_side, out_side);
+    }
+
+    const ALL_SIDES: [Side; 4] = [Side::Right, Side::Left, Side::Bottom, Side::Top];
+    let dx = rv.cx() - ru.cx();
+    let dy = rv.cy() - ru.cy();
+    let horiz_gap = dx.abs() - (ru.width() + rv.width()) * 0.5;
+    let vert_gap = dy.abs() - (ru.height() + rv.height()) * 0.5;
+
+    let mut u_block = [None::<f32>; 4];
+    let mut v_block = [None::<f32>; 4];
+    let mut get_u_block = |s: Side| -> f32 {
+        let i = s as usize;
+        if let Some(v) = u_block[i] {
+            v
+        } else {
+            let val = face_block_penalty(u, v, s, node_rects, group_headers);
+            u_block[i] = Some(val);
+            val
+        }
+    };
+    let mut get_v_block = |s: Side| -> f32 {
+        let i = s as usize;
+        if let Some(val) = v_block[i] {
+            val
+        } else {
+            let val = face_block_penalty(v, u, s, node_rects, group_headers);
+            v_block[i] = Some(val);
+            val
+        }
+    };
+
+    let side_geom_cost = |r_own: Rect, r_other: Rect, side: Side, is_src: bool| -> f32 {
+        let (nx, ny) = side.normal();
+        let (vx, vy) = if is_src { (dx, dy) } else { (-dx, -dy) };
+        let forward = vx * nx + vy * ny;
+        let own_span = if side.is_horizontal() {
+            (r_own.width() + r_other.width()) * 0.5
+        } else {
+            (r_own.height() + r_other.height()) * 0.5
+        };
+        let own_gap = forward - own_span;
+        let other_gap = if side.is_horizontal() { vert_gap } else { horiz_gap };
+
+        let mut cost = 0.0f32;
+        if own_gap < -4.0 {
+            cost += 165.0 + (-4.0 - own_gap) * 1.4;
+        }
+        cost += (other_gap - own_gap).max(0.0) * 1.15;
+
+        match flow_axis {
+            FlowAxis::LeftToRight => {
+                let want = if is_src { Side::Right } else { Side::Left };
+                if side == want && dx > 1.0 {
+                    let gap_f = ((horiz_gap + 6.0) / 24.0).clamp(0.0, 1.0);
+                    let slope_f = ((2.1 - dy.abs() / dx) / 0.45).clamp(0.0, 1.0);
+                    cost -= 34.0 * gap_f * slope_f;
+                }
+            }
+            FlowAxis::TopToBottom => {
+                let want = if is_src { Side::Bottom } else { Side::Top };
+                if side == want && dy > 1.0 {
+                    let gap_f = ((vert_gap + 2.0) / 14.0).clamp(0.0, 1.0);
+                    let slope_f = ((5.0 - dx.abs() / dy) / 1.0).clamp(0.0, 1.0);
+                    cost -= 72.0 * gap_f * slope_f;
+                }
+            }
+            FlowAxis::None => {}
+        }
+        cost
+    };
+
+    // Fast-path when previous faces are still unblocked and clearly forward-aligned
+    if let Some((ps, pt)) = prev_sides {
+        let gs = side_geom_cost(ru, rv, ps, true);
+        let gt = side_geom_cost(rv, ru, pt, false);
+        if gs < 12.0 && gt < 12.0 && get_u_block(ps) == 0.0 && get_v_block(pt) == 0.0 {
+            return (ps, pt);
+        }
+    }
+
+    let mut best_cost = f32::INFINITY;
+    let mut best_pair = (Side::Right, Side::Left);
+    for ss in ALL_SIDES {
+        let mut s_base = side_geom_cost(ru, rv, ss, true);
+        if let Some((ps, _)) = prev_sides {
+            if ss == ps {
+                s_base -= 58.0;
+            }
+        }
+        // Only evaluate probe obstacle check if this side's base score can beat best_cost
+        if s_base - 70.0 >= best_cost {
+            continue;
+        }
+        let sc = s_base + get_u_block(ss);
+        if sc - 70.0 >= best_cost {
+            continue;
+        }
+        for ts in ALL_SIDES {
+            let mut base = sc + side_geom_cost(rv, ru, ts, false);
+            let opposite = matches!(
+                (ss, ts),
+                (Side::Right, Side::Left)
+                    | (Side::Left, Side::Right)
+                    | (Side::Bottom, Side::Top)
+                    | (Side::Top, Side::Bottom)
+            );
+            if opposite {
+                base -= 12.0;
+            }
+            if let Some((_, pt)) = prev_sides {
+                if ts == pt {
+                    base -= 58.0;
+                }
+            }
+            if base >= best_cost {
+                continue;
+            }
+            let cost = base + get_v_block(ts);
+            if cost < best_cost {
+                best_cost = cost;
+                best_pair = (ss, ts);
+            }
+        }
+    }
+    best_pair
+}
+
+#[inline]
+fn segment_dist_to_axis_rect(ax: f32, ay: f32, bx: f32, by: f32, r: Rect) -> f32 {
+    let x0 = ax.min(bx);
+    let x1 = ax.max(bx);
+    let y0 = ay.min(by);
+    let y1 = ay.max(by);
+    let dx = if x1 < r.min_x {
+        r.min_x - x1
+    } else if x0 > r.max_x {
+        x0 - r.max_x
+    } else {
+        0.0
+    };
+    let dy = if y1 < r.min_y {
+        r.min_y - y1
+    } else if y0 > r.max_y {
+        y0 - r.max_y
+    } else {
+        0.0
+    };
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn face_block_penalty(
+    node: usize,
+    partner: usize,
+    side: Side,
+    node_rects: &[Rect],
+    group_headers: &[Rect],
+) -> f32 {
+    let r = node_rects[node];
+    let p = node_rects[partner];
+    let (nx, ny) = side.normal();
+    let probe_len = 56.0f32.min(dist2((r.cx(), r.cy()), (p.cx(), p.cy())).sqrt() * 0.48);
+    let sx = match side {
+        Side::Right => r.max_x,
+        Side::Left => r.min_x,
+        _ => r.cx(),
+    };
+    let sy = match side {
+        Side::Bottom => r.max_y,
+        Side::Top => r.min_y,
+        _ => r.cy(),
+    };
+    let ex = sx + nx * probe_len;
+    let ey = sy + ny * probe_len;
+
+    let mut pen = 0.0f32;
+    for (k, ob) in node_rects.iter().enumerate() {
+        if k == node || k == partner {
+            continue;
+        }
+        if ob.max_x < r.min_x - 65.0
+            || ob.min_x > r.max_x + 65.0
+            || ob.max_y < r.min_y - 65.0
+            || ob.min_y > r.max_y + 65.0
+        {
+            continue;
+        }
+        let d = segment_dist_to_axis_rect(sx, sy, ex, ey, *ob);
+        if d < 14.0 {
+            let t = (14.0 - d) / 14.0;
+            pen += t * t * 220.0;
+        }
+    }
+    for h in group_headers {
+        if h.width() > 0.0 {
+            if h.max_x < r.min_x - 65.0
+                || h.min_x > r.max_x + 65.0
+                || h.max_y < r.min_y - 65.0
+                || h.min_y > r.max_y + 65.0
+            {
+                continue;
+            }
+            let d = segment_dist_to_axis_rect(sx, sy, ex, ey, *h);
+            if d < 8.0 {
+                let t = (8.0 - d) / 8.0;
+                pen += t * 72.0;
+            }
+        }
+    }
+    pen
+}
+
+/// Build corridor-filtered Hanan axes for edge `(u -> v)` while pinning exact `s_stub`/`t_stub` coords.
+/// Keeps A* O(k^2) even when total graph N = 200+!
+#[allow(clippy::too_many_arguments)]
+fn build_local_hanan_axes(
+    s_stub: (f32, f32),
+    t_stub: (f32, f32),
+    node_rects: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+) -> (Vec<f32>, Vec<f32>) {
+    let corridor = Rect::new(
+        s_stub.0.min(t_stub.0) - 220.0,
+        s_stub.1.min(t_stub.1) - 180.0,
+        s_stub.0.max(t_stub.0) + 220.0,
+        s_stub.1.max(t_stub.1) + 180.0,
+    );
+    let filter = node_rects.len() > 36;
+    let mut xs = Vec::with_capacity(64);
+    let mut ys = Vec::with_capacity(64);
+
+    let lane = 15.0;
+    for r in node_rects {
+        if !filter || r.intersects(&corridor) {
+            xs.push(r.min_x - lane);
+            xs.push(r.max_x + lane);
+            ys.push(r.min_y - lane);
+            ys.push(r.max_y + lane);
+        }
+    }
+    for gb in group_boxes {
+        if gb.width() > 0.0 && (!filter || gb.intersects(&corridor)) {
+            xs.push(gb.min_x - 16.0);
+            xs.push(gb.max_x + 16.0);
+            ys.push(gb.min_y - 18.0);
+            ys.push(gb.max_y + 16.0);
+        }
+    }
+    // Also add lanes immediately right of each group header so edges can step neatly around titles!
+    for h in group_headers {
+        if h.width() > 0.0 && (!filter || h.intersects(&corridor)) {
+            xs.push(h.max_x + 12.0);
+            ys.push(h.min_y - 8.0);
+        }
+    }
+    // Always include outer perimeter bypass lanes
+    xs.push(global_bounds.min_x - 46.0);
+    xs.push(global_bounds.max_x + 46.0);
+    ys.push(global_bounds.min_y - 46.0);
+    ys.push(global_bounds.max_y + 46.0);
+    xs.push((s_stub.0 + t_stub.0) * 0.5);
+    ys.push((s_stub.1 + t_stub.1) * 0.5);
+
+    let x_pins = [s_stub.0, t_stub.0];
+    let y_pins = [s_stub.1, t_stub.1];
+    (dedup_keep_pins(xs, &x_pins, 1.2), dedup_keep_pins(ys, &y_pins, 1.2))
+}
+
+/// Deduplicate sorted coordinate axis while NEVER coalescing pinned stub coordinates away!
+fn dedup_keep_pins(mut vals: Vec<f32>, pins: &[f32], tol: f32) -> Vec<f32> {
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let mut out: Vec<f32> = Vec::with_capacity(vals.len() + pins.len());
+    for v in vals {
+        if pins.iter().any(|&p| (v - p).abs() < tol) {
+            continue;
+        }
+        if out.last().map_or(true, |&prev| (v - prev).abs() > tol) {
+            out.push(v);
+        }
+    }
+    for &p in pins {
+        if !out.iter().any(|&prev| (prev - p).abs() < 0.05) {
+            out.push(p);
+        }
+    }
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_orthogonal_edge(
+    ei: usize,
+    u: usize,
+    v: usize,
+    sp: (f32, f32),
+    tp: (f32, f32),
+    s_side: Side,
+    t_side: Side,
+    s_stub_len: f32,
+    t_stub_len: f32,
+    residual: bool,
+    res_rank: usize,
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    fast_nodes: &[Rect],
+    astar_tight_nodes: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    header_check_rects: &[Rect],
+    global_bounds: Rect,
+    used_segs: &mut Vec<SegRecord>,
+    prev_pts: &[(f32, f32)],
+) -> (RoutedEdge, bool) {
+    let (snx, sny) = s_side.normal();
+    let (tnx, tny) = t_side.normal();
+    let s_stub = safe_stub(sp, (snx, sny), s_stub_len, u, v, node_rects, padded_nodes);
+    let t_stub = safe_stub(tp, (tnx, tny), t_stub_len, v, u, node_rects, padded_nodes);
+
+    // 1. Staggered outward loop for residual skip arcs (checks both nodes & group headers!)
+    if residual {
+        let stagger = 48.0 + (res_rank as f32) * 18.0;
+        let raw = match s_side {
+            Side::Left => {
+                let out_x = node_rects[u].min_x.min(node_rects[v].min_x) - stagger;
+                vec![sp, (out_x, sp.1), (out_x, tp.1), tp]
+            }
+            Side::Right => {
+                let out_x = node_rects[u].max_x.max(node_rects[v].max_x) + stagger;
+                vec![sp, (out_x, sp.1), (out_x, tp.1), tp]
+            }
+            Side::Top => {
+                let out_y = node_rects[u].min_y.min(node_rects[v].min_y) - stagger;
+                vec![sp, (sp.0, out_y), (tp.0, out_y), tp]
+            }
+            Side::Bottom => {
+                let out_y = node_rects[u].max_y.max(node_rects[v].max_y) + stagger;
+                vec![sp, (sp.0, out_y), (tp.0, out_y), tp]
+            }
+        };
+        let pts = simplify_ortho(raw);
+        if has_no_hairpin(&pts)
+            && ortho_path_clear(&pts, u, v, s_side, t_side, node_rects, padded_nodes)
+            && !path_hits_any_rect(&pts, group_headers)
+        {
+            record_segments(&pts, used_segs);
+            return (finalize_ortho(ei, s_side, t_side, pts), true);
+        }
+    }
+
+    // 2. Try fast 1-bend / 2-bend direct orthogonal candidates with hysteresis band vs A*
+    let mid_x = (s_stub.0 + t_stub.0) * 0.5;
+    let mid_y = (s_stub.1 + t_stub.1) * 0.5;
+    let candidates = [
+        vec![sp, s_stub, (t_stub.0, s_stub.1), t_stub, tp],
+        vec![sp, s_stub, (s_stub.0, t_stub.1), t_stub, tp],
+        vec![sp, s_stub, (mid_x, s_stub.1), (mid_x, t_stub.1), t_stub, tp],
+        vec![sp, s_stub, (s_stub.0, mid_y), (t_stub.0, mid_y), t_stub, tp],
+    ];
+
+    let mut best_fast: Option<(f32, bool, Vec<(f32, f32)>)> = None;
+    for raw in candidates {
+        let pts = simplify_ortho(raw);
+        if !has_no_hairpin(&pts) {
+            continue;
+        }
+        if !ortho_path_clear(&pts, u, v, s_side, t_side, node_rects, fast_nodes) {
+            continue;
+        }
+        let header_hit = path_hits_any_rect(&pts, header_check_rects);
+        let cost = score_ortho_path(&pts, group_headers, used_segs, prev_pts);
+        if best_fast.as_ref().map_or(true, |(bc, _, _)| cost < *bc) {
+            best_fast = Some((cost, header_hit, pts));
+        }
+    }
+
+    if let Some((_, false, pts)) = best_fast {
+        record_segments(&pts, used_segs);
+        return (finalize_ortho(ei, s_side, t_side, pts), true);
+    }
+
+    // 3. Full obstacle-avoiding Hanan-grid A* with corridor continuity bias
+    if let Some(pts) = astar_ortho(
+        sp,
+        s_stub,
+        t_stub,
+        tp,
+        s_side,
+        t_side,
+        u,
+        v,
+        node_rects,
+        padded_nodes,
+        group_boxes,
+        group_headers,
+        global_bounds,
+        used_segs,
+        prev_pts,
+        false,
+    ) {
+        record_segments(&pts, used_segs);
+        return (finalize_ortho(ei, s_side, t_side, pts), false);
+    }
+
+    // Retry A* with lightly padded boxes (`2px`) if user dragged two nodes nearly touching
+    if let Some(pts) = astar_ortho(
+        sp,
+        s_stub,
+        t_stub,
+        tp,
+        s_side,
+        t_side,
+        u,
+        v,
+        node_rects,
+        astar_tight_nodes,
+        group_boxes,
+        group_headers,
+        global_bounds,
+        used_segs,
+        prev_pts,
+        false,
+    ) {
+        record_segments(&pts, used_segs);
+        return (finalize_ortho(ei, s_side, t_side, pts), false);
+    }
+
+    // Keep fast header-clipping candidate if it avoided all nodes
+    if let Some((_, _, pts)) = best_fast {
+        record_segments(&pts, used_segs);
+        return (finalize_ortho(ei, s_side, t_side, pts), true);
+    }
+
+    // Final A* retry with exact unpadded card bounds (`0px`) & buried-stub exit before outer perimeter
+    if let Some(pts) = astar_ortho(
+        sp,
+        s_stub,
+        t_stub,
+        tp,
+        s_side,
+        t_side,
+        u,
+        v,
+        node_rects,
+        node_rects,
+        group_boxes,
+        group_headers,
+        global_bounds,
+        used_segs,
+        prev_pts,
+        true,
+    ) {
+        record_segments(&pts, used_segs);
+        return (finalize_ortho(ei, s_side, t_side, pts), false);
+    }
+
+    // True outer-perimeter bypass fallback (NEVER slices through interior nodes!)
+    let top_y = global_bounds.min_y - 46.0;
+    let pts = simplify_ortho(vec![sp, s_stub, (s_stub.0, top_y), (t_stub.0, top_y), t_stub, tp]);
+    record_segments(&pts, used_segs);
+    (finalize_ortho(ei, s_side, t_side, pts), false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn astar_ortho(
+    sp: (f32, f32),
+    s_stub: (f32, f32),
+    t_stub: (f32, f32),
+    tp: (f32, f32),
+    s_side: Side,
+    t_side: Side,
+    u: usize,
+    v: usize,
+    node_rects: &[Rect],
+    obstacles: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+    used_segs: &[SegRecord],
+    prev_pts: &[(f32, f32)],
+    allow_enclosing_stub_escape: bool,
+) -> Option<Vec<(f32, f32)>> {
+    let (xs, ys) =
+        build_local_hanan_axes(s_stub, t_stub, node_rects, group_boxes, group_headers, global_bounds);
+    let nx = xs.len();
+    let ny = ys.len();
+    let si = nearest_idx(&xs, s_stub.0);
+    let sj = nearest_idx(&ys, s_stub.1);
+    let ti = nearest_idx(&xs, t_stub.0);
+    let tj = nearest_idx(&ys, t_stub.1);
+
+    // State: ((j * nx + i) * 3 + dir), dir: 0=Horz, 1=Vert, 2=Start
+    let total_states = nx * ny * 3;
+    let mut g_score = vec![f32::INFINITY; total_states];
+    let mut parent = vec![u32::MAX; total_states];
+    // Reject stubs inside obstacles before touching segments when no buried-stub escape is requested
+    let (snx, sny) = s_side.normal();
+    let (tnx, tny) = t_side.normal();
+    let s_dir = usize::from(!s_side.is_horizontal());
+    let t_dir = usize::from(!t_side.is_horizontal());
+    let u_box = node_rects[u].expand(-0.5, -0.5);
+    let v_box = node_rects[v].expand(-0.5, -0.5);
+    let grid_bounds = Rect::new(xs[0], ys[0], xs[nx - 1], ys[ny - 1]);
+
+    let local_obs: Vec<Rect> = obstacles
+        .iter()
+        .enumerate()
+        .filter(|&(k, r)| k != u && k != v && r.intersects(&grid_bounds))
+        .map(|(_, &r)| r)
+        .collect();
+
+    // Fast reject if start or goal stub already falls strictly inside an obstacle box
+    // (unless final fallback explicitly permits stepping straight out of a dragged-over stub)
+    let sx = xs[si];
+    let sy = ys[sj];
+    let tx = xs[ti];
+    let ty = ys[tj];
+    if !allow_enclosing_stub_escape
+        && local_obs
+            .iter()
+            .any(|ob| ob.contains_point(sx, sy) || ob.contains_point(tx, ty))
+    {
+        return None;
+    }
+
+    #[derive(Clone, Copy)]
+    struct HeapItem {
+        f: f32,
+        g: f32,
+        state: usize,
+    }
+    impl PartialEq for HeapItem {
+        fn eq(&self, other: &Self) -> bool { self.f == other.f }
+    }
+    impl Eq for HeapItem {}
+    impl PartialOrd for HeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    }
+    impl Ord for HeapItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal)
+        }
+    }
+
+    let start_state = (sj * nx + si) * 3 + 2;
+    g_score[start_state] = 0.0;
+    let mut open = BinaryHeap::new();
+    open.push(HeapItem {
+        f: (xs[si] - xs[ti]).abs() + (ys[sj] - ys[tj]).abs(),
+        g: 0.0,
+        state: start_state,
+    });
+
+    let has_prev = prev_pts.len() >= 2;
+    let prev_bounds = if has_prev {
+        points_bounds(prev_pts).expand(26.0, 26.0)
+    } else {
+        Rect::new(0.0, 0.0, 0.0, 0.0)
+    };
+
+    let eb = grid_bounds.expand(8.0, 8.0);
+    let local_used: Vec<SegRecord> = used_segs
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.ax.max(s.bx) >= eb.min_x
+                && s.ax.min(s.bx) <= eb.max_x
+                && s.ay.max(s.by) >= eb.min_y
+                && s.ay.min(s.by) <= eb.max_y
+        })
+        .collect();
+
+    let mut goal_state: Option<usize> = None;
+    let mut expansions = 0usize;
+    let max_expansions = if allow_enclosing_stub_escape { 900 } else { 2000 };
+
+    while let Some(HeapItem { f: _, g, state }) = open.pop() {
+        if g > g_score[state] + 1e-4 {
+            continue;
+        }
+        let cell = state / 3;
+        let dir = state % 3;
+        let i = cell % nx;
+        let j = cell / nx;
+
+        if i == ti && j == tj {
+            goal_state = Some(state);
+            break;
+        }
+        expansions += 1;
+        if expansions > max_expansions {
+            break;
+        }
+
+        let ax = xs[i];
+        let ay = ys[j];
+        let prev_step_dir = if parent[state] != u32::MAX {
+            let pcell = parent[state] as usize / 3;
+            let dx = ax - xs[pcell % nx];
+            let dy = ay - ys[pcell / nx];
+            (
+                if dx.abs() < 1e-4 { 0.0 } else if dx > 0.0 { 1.0 } else { -1.0 },
+                if dy.abs() < 1e-4 { 0.0 } else if dy > 0.0 { 1.0 } else { -1.0 },
+            )
+        } else {
+            (snx, sny)
+        };
+        let neighbors: [(isize, isize, usize); 4] = [(-1, 0, 0), (1, 0, 0), (0, -1, 1), (0, 1, 1)];
+
+        for (di, dj, ndir) in neighbors {
+            // Prevent 180° hairpin reversals along stub or previous grid step
+            if (di as f32) * prev_step_dir.0 + (dj as f32) * prev_step_dir.1 < -0.5 {
+                continue;
+            }
+            if dir == 2 && (di as f32) * snx + (dj as f32) * sny < -0.5 {
+                continue;
+            }
+            let ni_s = i as isize + di;
+            let nj_s = j as isize + dj;
+            if ni_s < 0 || nj_s < 0 || ni_s >= nx as isize || nj_s >= ny as isize {
+                continue;
+            }
+            let ni = ni_s as usize;
+            let nj = nj_s as usize;
+            // Forbid arriving at t_stub moving along +t_side.normal() (always a 180° hairpin over t_stub->tp!)
+            if ni == ti && nj == tj && (di as f32) * tnx + (dj as f32) * tny > 0.5 {
+                continue;
+            }
+            let bx = xs[ni];
+            let by = ys[nj];
+
+            let allow_u_exit = allow_enclosing_stub_escape && u_box.contains_point(tx, ty) && u_box.contains_point(bx, by);
+            let allow_v_exit = allow_enclosing_stub_escape && v_box.contains_point(sx, sy) && v_box.contains_point(ax, ay);
+            if (!allow_u_exit && segment_intersects_rect(ax, ay, bx, by, u_box))
+                || (!allow_v_exit && segment_intersects_rect(ax, ay, bx, by, v_box))
+            {
+                continue;
+            }
+            let mut blocked = false;
+            for ob in &local_obs {
+                if allow_enclosing_stub_escape
+                    && ((ob.contains_point(sx, sy) && ob.contains_point(ax, ay))
+                        || (ob.contains_point(tx, ty) && ob.contains_point(bx, by)))
+                {
+                    continue;
+                }
+                if segment_intersects_rect(ax, ay, bx, by, *ob) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+
+            let seg_len = (bx - ax).abs() + (by - ay).abs();
+            let prev_dir = if dir == 2 { s_dir } else { dir };
+            let mut turn_cost = if prev_dir != ndir { 72.0 } else { 0.0 };
+            if ni == ti && nj == tj && ndir != t_dir {
+                turn_cost += 45.0;
+            }
+            let header_cost = if group_headers
+                .iter()
+                .any(|h| h.width() > 0.0 && segment_intersects_rect(ax, ay, bx, by, *h))
+            {
+                420.0
+            } else {
+                0.0
+            };
+            let shared_cost = if seg_overlaps_used(ax, ay, bx, by, &local_used) {
+                95.0
+            } else {
+                0.0
+            };
+            let cross_cost = (seg_crosses_used(ax, ay, bx, by, &local_used) as f32) * 165.0;
+
+            let dev_cost = if has_prev
+                && !(prev_bounds.contains_point((ax + bx) * 0.5, (ay + by) * 0.5)
+                    && seg_near_polyline_same_dir(ax, ay, bx, by, ndir == 0, prev_pts, 26.0))
+            {
+                seg_len * 0.42 + if prev_dir != ndir { 18.0 } else { 0.0 }
+            } else {
+                0.0
+            };
+
+            let next_state = (nj * nx + ni) * 3 + ndir;
+            let cand_g = g + seg_len + turn_cost + header_cost + shared_cost + cross_cost + dev_cost;
+            if cand_g < g_score[next_state] {
+                g_score[next_state] = cand_g;
+                parent[next_state] = state as u32;
+                let h = (bx - xs[ti]).abs() + (by - ys[tj]).abs();
+                open.push(HeapItem {
+                    f: cand_g + h,
+                    g: cand_g,
+                    state: next_state,
+                });
+            }
+        }
+    }
+
+    let mut cur = goal_state?;
+    let mut rev_pts = Vec::new();
+    while cur != start_state {
+        let cell = cur / 3;
+        rev_pts.push((xs[cell % nx], ys[cell / nx]));
+        let p = parent[cur];
+        if p == u32::MAX {
+            break;
+        }
+        cur = p as usize;
+    }
+    rev_pts.push((xs[si], ys[sj]));
+    rev_pts.reverse();
+
+    let mut full = Vec::with_capacity(rev_pts.len() + 2);
+    full.push(sp);
+    full.extend(rev_pts);
+    full.push(tp);
+    let simplified = simplify_ortho(full);
+    if has_no_hairpin(&simplified) {
+        Some(simplified)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_curved_edge(
+    ei: usize,
+    u: usize,
+    v: usize,
+    sp: (f32, f32),
+    tp: (f32, f32),
+    s_side: Side,
+    t_side: Side,
+    s_stub_len: f32,
+    t_stub_len: f32,
+    residual: bool,
+    res_rank: usize,
+    pidx: usize,
+    multi: usize,
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    arch_nodes: &[Rect],
+    arch_nodes_loose: &[Rect],
+    astar_tight_nodes: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+    used_segs: &mut Vec<SegRecord>,
+    prev_curve: Option<(f32, bool)>,
+    prev_sign: f32,
+    prev_ortho_pts: &[(f32, f32)],
+) -> (RoutedEdge, f32, bool, Option<Vec<(f32, f32)>>) {
+    // Canonical chord normal based on (min(u, v), max(u, v)) so opposing A->B and B->A
+    // ALWAYS separate onto OPPOSITE sides instead of cancelling!
+    let (ca, cb) = if u < v { (sp, tp) } else { (tp, sp) };
+    let cdx = cb.0 - ca.0;
+    let cdy = cb.1 - ca.1;
+    let dist = (cdx * cdx + cdy * cdy).sqrt().max(1.0);
+    let nx = -cdy / dist;
+    let ny = cdx / dist;
+
+    // 1. Staggered outward residual skip arcs (checks both nodes & headers!)
+    if residual {
+        let stagger = 58.0 + (res_rank as f32) * 20.0;
+        let pts = match s_side {
+            Side::Left => {
+                let out_x = node_rects[u].min_x.min(node_rects[v].min_x) - stagger;
+                vec![sp, (out_x, sp.1), (out_x, tp.1), tp]
+            }
+            Side::Right => {
+                let out_x = node_rects[u].max_x.max(node_rects[v].max_x) + stagger;
+                vec![sp, (out_x, sp.1), (out_x, tp.1), tp]
+            }
+            Side::Top => {
+                let out_y = node_rects[u].min_y.min(node_rects[v].min_y) - stagger;
+                vec![sp, (sp.0, out_y), (tp.0, out_y), tp]
+            }
+            Side::Bottom => {
+                let out_y = node_rects[u].max_y.max(node_rects[v].max_y) + stagger;
+                vec![sp, (sp.0, out_y), (tp.0, out_y), tp]
+            }
+        };
+        if cubic_clear(&pts, u, v, s_side, t_side, node_rects, padded_nodes) == 0.0
+            && cubic_header_penalty(&pts, group_headers) == 0.0
+        {
+            return (finalize_cubic(ei, s_side, t_side, pts), 0.0, true, None);
+        }
+    }
+
+    // 2. Test candidate single-arch cubic Béziers with outward-clamped handles & hysteresis
+    let (snx, sny) = s_side.normal();
+    let (tnx, tny) = t_side.normal();
+    let handle_base = (dist * 0.34).clamp(32.0, 125.0);
+    let handle = match (s_side, t_side) {
+        (Side::Bottom, Side::Top) | (Side::Top, Side::Bottom) => {
+            ((tp.1 - sp.1).abs() * 0.68).clamp(24.0, handle_base)
+        }
+        (Side::Right, Side::Left) | (Side::Left, Side::Right) => {
+            ((tp.0 - sp.0).abs() * 0.68).clamp(24.0, handle_base)
+        }
+        _ => handle_base,
+    };
+
+    let multi_bias = if multi > 1 {
+        let sign = if pidx % 2 == 0 { 1.0 } else { -1.0 };
+        let tier = ((pidx / 2) + 1) as f32;
+        sign * tier * 48.0
+    } else {
+        0.0
+    };
+
+    let mut offsets = Vec::with_capacity(18);
+    offsets.push(multi_bias);
+    if let Some((po, true)) = prev_curve {
+        if (po - multi_bias).abs() > 2.0 {
+            offsets.push(po);
+        }
+        if po.abs() > 20.0 {
+            let relax = po - po.signum() * 18.0;
+            if (relax - multi_bias).abs() > 4.0 {
+                offsets.push(relax);
+            }
+        }
+    }
+    for step in [34.0, 68.0, 108.0, 152.0, 200.0, 256.0] {
+        offsets.push(multi_bias + step);
+        offsets.push(multi_bias - step);
+    }
+
+    let mut best: Option<(f32, f32, f32, f32, Vec<(f32, f32)>)> = None;
+    for off in offsets {
+        let c1 = clamp_handle_outward(
+            sp,
+            (snx, sny),
+            (sp.0 + snx * handle + nx * off, sp.1 + sny * handle + ny * off),
+            18.0,
+        );
+        let c2 = clamp_handle_outward(
+            tp,
+            (tnx, tny),
+            (tp.0 + tnx * handle + nx * off, tp.1 + tny * handle + ny * off),
+            18.0,
+        );
+        let pts = vec![sp, c1, c2, tp];
+        // Require wider clearance when relaxing back toward multi_bias so arches don't ping-pong into moving nodes
+        let check_nodes = match prev_curve {
+            Some((po, true)) if (off - multi_bias).abs() + 2.0 < (po - multi_bias).abs() => arch_nodes_loose,
+            _ => arch_nodes,
+        };
+        let node_pen = cubic_clear(&pts, u, v, s_side, t_side, node_rects, check_nodes);
+        let hdr_pen = cubic_header_penalty(&pts, group_headers);
+        let sign_flip = if prev_sign != 0.0 && off.abs() > 8.0 && prev_sign * off < 0.0 {
+            240.0
+        } else {
+            0.0
+        };
+        let cont_pen = if let Some((po, true)) = prev_curve {
+            (off - po).abs() * 1.12 + sign_flip
+        } else {
+            sign_flip
+        };
+        let cost = node_pen * 100_000.0 + hdr_pen * 3500.0 + (off - multi_bias).abs() * 1.3 + cont_pen;
+        if best.as_ref().map_or(true, |(bc, _, _, _, _)| cost < *bc) {
+            best = Some((cost, off, node_pen, hdr_pen, pts));
+        }
+    }
+
+    if let Some((_, best_off, node_pen, hdr_pen, pts)) = &best {
+        let block_opposite_extreme_arch = matches!(prev_curve, Some((_, false)))
+            && prev_sign != 0.0
+            && best_off.abs() > 75.0
+            && prev_sign * *best_off < 0.0;
+        if *node_pen == 0.0 && *hdr_pen == 0.0 && !block_opposite_extreme_arch {
+            return (finalize_cubic(ei, s_side, t_side, pts.clone()), *best_off, true, None);
+        }
+    }
+
+    // 3. Obstacle-free Hanan A* -> smoothed C1 cubic spline fallback (with corridor continuity!)
+    let s_stub = safe_stub(sp, (snx, sny), s_stub_len, u, v, node_rects, padded_nodes);
+    let t_stub = safe_stub(tp, (tnx, tny), t_stub_len, v, u, node_rects, padded_nodes);
+    if let Some(ortho_pts) = astar_ortho(
+        sp,
+        s_stub,
+        t_stub,
+        tp,
+        s_side,
+        t_side,
+        u,
+        v,
+        node_rects,
+        padded_nodes,
+        group_boxes,
+        group_headers,
+        global_bounds,
+        used_segs,
+        prev_ortho_pts,
+        false,
+    )
+    .or_else(|| {
+        astar_ortho(
+            sp,
+            s_stub,
+            t_stub,
+            tp,
+            s_side,
+            t_side,
+            u,
+            v,
+            node_rects,
+            astar_tight_nodes,
+            group_boxes,
+            group_headers,
+            global_bounds,
+            used_segs,
+            prev_ortho_pts,
+            false,
+        )
+    })
+    .or_else(|| {
+        astar_ortho(
+            sp,
+            s_stub,
+            t_stub,
+            tp,
+            s_side,
+            t_side,
+            u,
+            v,
+            node_rects,
+            node_rects,
+            group_boxes,
+            group_headers,
+            global_bounds,
+            used_segs,
+            prev_ortho_pts,
+            true,
+        )
+    }) {
+        record_segments(&ortho_pts, used_segs);
+        let spline = polyline_to_smooth_cubics(&ortho_pts, u, v, node_rects);
+        return (finalize_cubic(ei, s_side, t_side, spline), multi_bias, false, Some(ortho_pts));
+    }
+
+    // Preserve best deflected candidate instead of reverting to an un-deflected colliding curve
+    if let Some((_, best_off, _, _, pts)) = best {
+        return (finalize_cubic(ei, s_side, t_side, pts), best_off, true, None);
+    }
+
+    let c1 = (sp.0 + snx * handle, sp.1 + sny * handle);
+    let c2 = (tp.0 + tnx * handle, tp.1 + tny * handle);
+    (finalize_cubic(ei, s_side, t_side, vec![sp, c1, c2, tp]), multi_bias, true, None)
+}
+
+/// Ensure cubic control handle stays strictly in front of its port face (prevents looping back into node!).
+#[inline]
+fn clamp_handle_outward(
+    port: (f32, f32),
+    normal: (f32, f32),
+    ctrl: (f32, f32),
+    min_forward: f32,
+) -> (f32, f32) {
+    let vx = ctrl.0 - port.0;
+    let vy = ctrl.1 - port.1;
+    let proj = vx * normal.0 + vy * normal.1;
+    if proj < min_forward {
+        let boost = min_forward - proj;
+        (ctrl.0 + normal.0 * boost, ctrl.1 + normal.1 * boost)
+    } else {
+        ctrl
+    }
+}
+
+/// Convert an obstacle-free orthogonal polyline into smooth C1 cubic Bézier segments,
+/// clamping each corner's rounding radius to actual nearby node clearance so rounded corners
+/// NEVER clip endpoint or obstacle corners.
+fn polyline_to_smooth_cubics(
+    pts: &[(f32, f32)],
+    u: usize,
+    v: usize,
+    node_rects: &[Rect],
+) -> Vec<(f32, f32)> {
+    if pts.len() <= 2 {
+        let a = pts[0];
+        let b = *pts.last().unwrap_or(&a);
+        return vec![
+            a,
+            (a.0 + (b.0 - a.0) / 3.0, a.1 + (b.1 - a.1) / 3.0),
+            (a.0 + (b.0 - a.0) * 2.0 / 3.0, a.1 + (b.1 - a.1) * 2.0 / 3.0),
+            b,
+        ];
+    }
+
+    let mut anchors = Vec::with_capacity(pts.len() * 3);
+    anchors.push(pts[0]);
+    for i in 1..(pts.len() - 1) {
+        let prev = pts[i - 1];
+        let cur = pts[i];
+        let next = pts[i + 1];
+        let d1 = dist2(prev, cur).sqrt().max(1.0);
+        let d2 = dist2(cur, next).sqrt().max(1.0);
+        // Bound corner radius by proximity to any node box (including u and v)
+        let mut r = 20.0f32.min(d1 * 0.40).min(d2 * 0.40);
+        for (k, nr) in node_rects.iter().enumerate() {
+            let clearance = dist_point_to_rect(cur.0, cur.1, *nr);
+            let limit = if k == u || k == v {
+                (clearance * 0.85).max(3.0)
+            } else {
+                (clearance * 1.35).max(4.0)
+            };
+            r = r.min(limit);
+        }
+        let p_in = (cur.0 + (prev.0 - cur.0) / d1 * r, cur.1 + (prev.1 - cur.1) / d1 * r);
+        let p_out = (cur.0 + (next.0 - cur.0) / d2 * r, cur.1 + (next.1 - cur.1) / d2 * r);
+        anchors.push(p_in);
+        anchors.push(cur);
+        anchors.push(p_out);
+    }
+    anchors.push(*pts.last().unwrap());
+
+    let mut out = vec![anchors[0]];
+    let mut idx = 0;
+    while idx + 1 < anchors.len() {
+        if idx % 3 == 1 && idx + 2 < anchors.len() {
+            let p0 = anchors[idx];
+            let q = anchors[idx + 1];
+            let p2 = anchors[idx + 2];
+            let c1 = (p0.0 + (q.0 - p0.0) * (2.0 / 3.0), p0.1 + (q.1 - p0.1) * (2.0 / 3.0));
+            let c2 = (p2.0 + (q.0 - p2.0) * (2.0 / 3.0), p2.1 + (q.1 - p2.1) * (2.0 / 3.0));
+            out.push(c1);
+            out.push(c2);
+            out.push(p2);
+            idx += 2;
+        } else {
+            let a = anchors[idx];
+            let b = anchors[idx + 1];
+            out.push((a.0 + (b.0 - a.0) / 3.0, a.1 + (b.1 - a.1) / 3.0));
+            out.push((a.0 + (b.0 - a.0) * 2.0 / 3.0, a.1 + (b.1 - a.1) * 2.0 / 3.0));
+            out.push(b);
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn cubic_clear(
+    pts: &[(f32, f32)],
+    u: usize,
+    v: usize,
+    s_side: Side,
+    t_side: Side,
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+) -> f32 {
+    let mut pen = 0.0f32;
+    let u_in = node_rects[u].expand(-1.5, -1.5);
+    let v_in = node_rects[v].expand(-1.5, -1.5);
+    let (snx, sny) = s_side.normal();
+    let (tnx, tny) = t_side.normal();
+    let steps = 28;
+    let mut prev = (pts[0].0 + snx * 2.0, pts[0].1 + sny * 2.0);
+    for s in 1..=steps {
+        let t = s as f32 / steps as f32;
+        let cur = if s == steps {
+            (pts[3].0 + tnx * 2.0, pts[3].1 + tny * 2.0)
+        } else {
+            eval_cubic(pts[0], pts[1], pts[2], pts[3], t)
+        };
+        if segment_intersects_rect(prev.0, prev.1, cur.0, cur.1, u_in)
+            || segment_intersects_rect(prev.0, prev.1, cur.0, cur.1, v_in)
+        {
+            pen += 1.0;
+        }
+        for (k, ob) in padded_nodes.iter().enumerate() {
+            if k == u || k == v {
+                continue;
+            }
+            if segment_intersects_rect(prev.0, prev.1, cur.0, cur.1, *ob) {
+                pen += 1.0;
+            }
+        }
+        prev = cur;
+    }
+    pen
+}
+
+fn cubic_header_penalty(pts: &[(f32, f32)], headers: &[Rect]) -> f32 {
+    let mut pen = 0.0f32;
+    let steps = 22;
+    let mut prev = pts[0];
+    for s in 1..=steps {
+        let cur = eval_cubic(pts[0], pts[1], pts[2], pts[3], s as f32 / steps as f32);
+        for h in headers {
+            if h.width() > 0.0 && segment_intersects_rect(prev.0, prev.1, cur.0, cur.1, *h) {
+                pen += 1.0;
+            }
+        }
+        prev = cur;
+    }
+    pen
+}
+
+fn safe_stub(
+    p: (f32, f32),
+    normal: (f32, f32),
+    desired: f32,
+    own: usize,
+    partner: usize,
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+) -> (f32, f32) {
+    let mut len = desired;
+    for _ in 0..5 {
+        let cand = (p.0 + normal.0 * len, p.1 + normal.1 * len);
+        let hits = padded_nodes.iter().enumerate().any(|(k, ob)| {
+            k != own && k != partner && segment_intersects_rect(p.0, p.1, cand.0, cand.1, *ob)
+        });
+        if !hits {
+            return cand;
+        }
+        len *= 0.65;
+    }
+    // Check against actual unpadded node_rects if tight drag
+    let mut len2 = 10.0f32;
+    for _ in 0..4 {
+        let cand = (p.0 + normal.0 * len2, p.1 + normal.1 * len2);
+        let hits = node_rects.iter().enumerate().any(|(k, ob)| {
+            k != own && k != partner && segment_intersects_rect(p.0, p.1, cand.0, cand.1, *ob)
+        });
+        if !hits {
+            return cand;
+        }
+        len2 *= 0.6;
+    }
+    (p.0 + normal.0 * 3.0, p.1 + normal.1 * 3.0)
+}
+
+fn ortho_path_clear(
+    pts: &[(f32, f32)],
+    u: usize,
+    v: usize,
+    s_side: Side,
+    t_side: Side,
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+) -> bool {
+    if pts.len() < 2 {
+        return false;
+    }
+    // Verify departure and arrival directions do not slice backward into u or v
+    let (snx, sny) = s_side.normal();
+    let (tnx, tny) = t_side.normal();
+    let d0x = pts[1].0 - pts[0].0;
+    let d0y = pts[1].1 - pts[0].1;
+    if d0x * snx + d0y * sny < -0.5 {
+        return false;
+    }
+    let last = pts.len() - 1;
+    let dnx = pts[last - 1].0 - pts[last].0;
+    let dny = pts[last - 1].1 - pts[last].1;
+    if dnx * tnx + dny * tny < -0.5 {
+        return false;
+    }
+
+    let u_in = node_rects[u].expand(-1.5, -1.5);
+    let v_in = node_rects[v].expand(-1.5, -1.5);
+
+    for seg_idx in 0..last {
+        let mut a = pts[seg_idx];
+        let mut b = pts[seg_idx + 1];
+        if seg_idx == 0 {
+            a = (a.0 + snx * 2.5, a.1 + sny * 2.5);
+        }
+        if seg_idx + 1 == last {
+            b = (b.0 + tnx * 2.5, b.1 + tny * 2.5);
+        }
+        if segment_intersects_rect(a.0, a.1, b.0, b.1, u_in)
+            || segment_intersects_rect(a.0, a.1, b.0, b.1, v_in)
+        {
+            return false;
+        }
+        for (k, ob) in padded_nodes.iter().enumerate() {
+            if k == u || k == v {
+                continue;
+            }
+            if segment_intersects_rect(a.0, a.1, b.0, b.1, *ob) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_hits_any_rect(pts: &[(f32, f32)], rects: &[Rect]) -> bool {
+    for w in pts.windows(2) {
+        for r in rects {
+            if r.width() > 0.0 && segment_intersects_rect(w[0].0, w[0].1, w[1].0, w[1].1, *r) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_no_hairpin(pts: &[(f32, f32)]) -> bool {
+    if pts.len() < 3 {
+        return true;
+    }
+    for w in pts.windows(3) {
+        let abx = w[1].0 - w[0].0;
+        let aby = w[1].1 - w[0].1;
+        let bcx = w[2].0 - w[1].0;
+        let bcy = w[2].1 - w[1].1;
+        if abx * bcx + aby * bcy < -0.5 {
+            return false;
+        }
+    }
+    true
+}
+
+fn seg_near_polyline_same_dir(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    horiz: bool,
+    poly: &[(f32, f32)],
+    tol: f32,
+) -> bool {
+    let (lo, hi) = if horiz {
+        (ax.min(bx), ax.max(bx))
+    } else {
+        (ay.min(by), ay.max(by))
+    };
+    let fixed = if horiz { ay } else { ax };
+    for w in poly.windows(2) {
+        let p_horiz = (w[1].1 - w[0].1).abs() < 1.5;
+        let p_vert = (w[1].0 - w[0].0).abs() < 1.5;
+        if (horiz && !p_horiz) || (!horiz && !p_vert) {
+            continue;
+        }
+        let (p_fixed, p_lo, p_hi) = if horiz {
+            (w[0].1, w[0].0.min(w[1].0), w[0].0.max(w[1].0))
+        } else {
+            (w[0].0, w[0].1.min(w[1].1), w[0].1.max(w[1].1))
+        };
+        if (fixed - p_fixed).abs() <= tol && lo <= p_hi + tol && hi >= p_lo - tol {
+            return true;
+        }
+    }
+    false
+}
+
+fn sample_polyline_t(pts: &[(f32, f32)]) -> [(f32, f32); 3] {
+    if pts.is_empty() {
+        return [(0.0, 0.0); 3];
+    }
+    if pts.len() == 1 {
+        return [pts[0], pts[0], pts[0]];
+    }
+    let mut total = 0.0f32;
+    for w in pts.windows(2) {
+        total += dist2(w[0], w[1]).sqrt();
+    }
+    if total <= 1e-4 {
+        return [pts[0], pts[0], pts[0]];
+    }
+    let mut out = [pts[0]; 3];
+    let targets = [total * 0.25, total * 0.50, total * 0.75];
+    let mut ti = 0usize;
+    let mut acc = 0.0f32;
+    for w in pts.windows(2) {
+        let sl = dist2(w[0], w[1]).sqrt();
+        let next_acc = acc + sl;
+        while ti < 3 && targets[ti] <= next_acc + 1e-4 {
+            let f = if sl > 1e-4 { ((targets[ti] - acc) / sl).clamp(0.0, 1.0) } else { 0.0 };
+            out[ti] = (w[0].0 + (w[1].0 - w[0].0) * f, w[0].1 + (w[1].1 - w[0].1) * f);
+            ti += 1;
+        }
+        acc = next_acc;
+        if ti >= 3 {
+            break;
+        }
+    }
+    while ti < 3 {
+        out[ti] = pts[pts.len() - 1];
+        ti += 1;
+    }
+    out
+}
+
+fn polyline_deviation(a: &[(f32, f32)], b: &[(f32, f32)]) -> f32 {
+    if a.len() < 2 || b.len() < 2 {
+        return 0.0;
+    }
+    let pa = sample_polyline_t(a);
+    let pb = sample_polyline_t(b);
+    let mut sum = 0.0f32;
+    for k in 0..3 {
+        sum += dist2(pa[k], pb[k]).sqrt();
+    }
+    sum / 3.0
+}
+
+fn score_ortho_path(
+    pts: &[(f32, f32)],
+    headers: &[Rect],
+    used_segs: &[SegRecord],
+    prev_pts: &[(f32, f32)],
+) -> f32 {
+    let mut len = 0.0f32;
+    let mut penalty = 0.0f32;
+    let bends = pts.len().saturating_sub(2) as f32;
+    for w in pts.windows(2) {
+        len += (w[1].0 - w[0].0).abs() + (w[1].1 - w[0].1).abs();
+        for h in headers {
+            if h.width() > 0.0 && segment_intersects_rect(w[0].0, w[0].1, w[1].0, w[1].1, *h) {
+                penalty += 320.0;
+            }
+        }
+        if seg_overlaps_used(w[0].0, w[0].1, w[1].0, w[1].1, used_segs) {
+            penalty += 95.0;
+        }
+        penalty += (seg_crosses_used(w[0].0, w[0].1, w[1].0, w[1].1, used_segs) as f32) * 165.0;
+    }
+    if prev_pts.len() >= 2 {
+        let dev = polyline_deviation(pts, prev_pts);
+        let bend_diff = if pts.len() != prev_pts.len() { 38.0 } else { 0.0 };
+        penalty += (dev * 2.4).min(380.0) + bend_diff;
+    }
+    len + bends * 68.0 + penalty
+}
+
+fn seg_crosses_used(ax: f32, ay: f32, bx: f32, by: f32, used: &[SegRecord]) -> usize {
+    let horiz = (ay - by).abs() < 1.5;
+    let mut count = 0usize;
+    if horiz {
+        let (x0, x1) = (ax.min(bx), ax.max(bx));
+        for s in used {
+            if s.horiz {
+                continue;
+            }
+            let (sy0, sy1) = (s.ay.min(s.by), s.ay.max(s.by));
+            if s.ax > x0 + 3.0 && s.ax < x1 - 3.0 && ay > sy0 + 3.0 && ay < sy1 - 3.0 {
+                count += 1;
+            }
+        }
+    } else {
+        let (y0, y1) = (ay.min(by), ay.max(by));
+        for s in used {
+            if !s.horiz {
+                continue;
+            }
+            let (sx0, sx1) = (s.ax.min(s.bx), s.ax.max(s.bx));
+            if s.ay > y0 + 3.0 && s.ay < y1 - 3.0 && ax > sx0 + 3.0 && ax < sx1 - 3.0 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn seg_overlaps_used(ax: f32, ay: f32, bx: f32, by: f32, used: &[SegRecord]) -> bool {
+    let horiz = (ay - by).abs() < 1.5;
+    for s in used {
+        if s.horiz != horiz {
+            continue;
+        }
+        if horiz {
+            if (ay - s.ay).abs() < 6.0
+                && ax.min(bx) < s.ax.max(s.bx) - 4.0
+                && ax.max(bx) > s.ax.min(s.bx) + 4.0
+            {
+                return true;
+            }
+        } else if (ax - s.ax).abs() < 6.0
+            && ay.min(by) < s.ay.max(s.by) - 4.0
+            && ay.max(by) > s.ay.min(s.by) + 4.0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_segments(pts: &[(f32, f32)], used: &mut Vec<SegRecord>) {
+    for w in pts.windows(2) {
+        if dist2(w[0], w[1]) < 4.0 {
+            continue;
+        }
+        used.push(SegRecord {
+            ax: w[0].0,
+            ay: w[0].1,
+            bx: w[1].0,
+            by: w[1].1,
+            horiz: (w[0].1 - w[1].1).abs() < 1.5,
+        });
+    }
+}
+
+/// Smooth cluster-based bus nudging: groups nearby overlapping interior segments across edges,
+/// fans them continuously around the cluster mean toward `8px` spacing (zero snap at cluster boundary!),
+/// and validates each shifted polyline against endpoints, obstacles, and group headers before committing.
+fn nudge_parallel_ortho_clusters(
+    routed: &mut [RoutedEdge],
+    edges: &[crate::ir::EdgeIR],
+    edge_sides: &[(Side, Side, bool)],
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    group_headers: &[Rect],
+) {
+    #[derive(Clone, Copy)]
+    struct IntSeg {
+        ei: usize,
+        si: usize,
+        horiz: bool,
+        coord: f32,
+        span_lo: f32,
+        span_hi: f32,
+    }
+
+    let mut segs: Vec<IntSeg> = Vec::new();
+    for (ei, r) in routed.iter().enumerate() {
+        let len = r.control_pts.len();
+        if len < 4 {
+            continue;
+        }
+        for si in 1..(len - 2) {
+            let a = r.control_pts[si];
+            let b = r.control_pts[si + 1];
+            if (a.1 - b.1).abs() < 1.0 && (a.0 - b.0).abs() > 8.0 {
+                segs.push(IntSeg {
+                    ei,
+                    si,
+                    horiz: true,
+                    coord: a.1,
+                    span_lo: a.0.min(b.0),
+                    span_hi: a.0.max(b.0),
+                });
+            } else if (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() > 8.0 {
+                segs.push(IntSeg {
+                    ei,
+                    si,
+                    horiz: false,
+                    coord: a.0,
+                    span_lo: a.1.min(b.1),
+                    span_hi: a.1.max(b.1),
+                });
+            }
+        }
+    }
+
+    let mut visited = vec![false; segs.len()];
+    let mut dirty_edges = vec![false; routed.len()];
+    let lane_step = 8.0f32;
+
+    for i in 0..segs.len() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut cluster = vec![i];
+        let base = segs[i];
+        for j in (i + 1)..segs.len() {
+            if visited[j] || segs[j].horiz != base.horiz || segs[j].ei == base.ei {
+                continue;
+            }
+            if (segs[j].coord - base.coord).abs() < lane_step
+                && segs[j].span_lo < base.span_hi
+                && segs[j].span_hi > base.span_lo
+            {
+                visited[j] = true;
+                cluster.push(j);
+            }
+        }
+        if cluster.len() < 2 {
+            continue;
+        }
+        cluster.sort_by(|&a, &b| {
+            let ca = segs[a].coord;
+            let cb = segs[b].coord;
+            if (ca - cb).abs() > 1.0 {
+                ca.partial_cmp(&cb).unwrap_or(Ordering::Equal)
+            } else {
+                segs[a].ei.cmp(&segs[b].ei)
+            }
+        });
+        let k = cluster.len() as f32;
+        let mean_coord: f32 = cluster.iter().map(|&idx| segs[idx].coord).sum::<f32>() / k;
+
+        for (rank, &idx) in cluster.iter().enumerate() {
+            let seg = segs[idx];
+            let target_coord = mean_coord + (rank as f32 - (k - 1.0) * 0.5) * lane_step;
+            let raw_shift = target_coord - seg.coord;
+            if raw_shift.abs() < 0.25 {
+                continue;
+            }
+            let max_span_overlap = cluster
+                .iter()
+                .filter(|&&other| other != idx)
+                .map(|&other| {
+                    let o = segs[other];
+                    (seg.span_hi.min(o.span_hi) - seg.span_lo.max(o.span_lo)).max(0.0)
+                })
+                .fold(0.0f32, f32::max);
+            let span_ramp = (max_span_overlap / 12.0).clamp(0.0, 1.0);
+            let max_coord_prox = cluster
+                .iter()
+                .filter(|&&other| other != idx)
+                .map(|&other| ((lane_step - (seg.coord - segs[other].coord).abs()) / lane_step).clamp(0.0, 1.0))
+                .fold(0.0f32, f32::max);
+            let offset = raw_shift * span_ramp * max_coord_prox;
+            if offset.abs() < 0.25 {
+                continue;
+            }
+            let (dx, dy) = if seg.horiz { (0.0, offset) } else { (offset, 0.0) };
+            let mut trial = routed[seg.ei].control_pts.clone();
+            trial[seg.si].0 += dx;
+            trial[seg.si].1 += dy;
+            trial[seg.si + 1].0 += dx;
+            trial[seg.si + 1].1 += dy;
+
+            let e = &edges[seg.ei];
+            let (s_side, t_side, _) = edge_sides[seg.ei];
+            if ortho_path_clear(&trial, e.from, e.to, s_side, t_side, node_rects, padded_nodes)
+                && !path_hits_any_rect(&trial, group_headers)
+            {
+                routed[seg.ei].control_pts = trial;
+                dirty_edges[seg.ei] = true;
+            }
+        }
+    }
+
+    for (ei, dirty) in dirty_edges.into_iter().enumerate() {
+        if dirty {
+            let r = &mut routed[ei];
+            let (samples, cum_len, total_len, bounds) = sample_polyline(&r.control_pts);
+            r.samples = samples;
+            r.cum_len = cum_len;
+            r.total_len = total_len;
+            r.bounds = bounds;
+        }
+    }
+}
+
+/// Collapse ONLY same-direction collinear points (never erases a 180° reversal!) and strip zero-length dups.
+fn simplify_ortho(raw: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let mut dedup: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
+    for p in raw {
+        if dedup.last().map_or(true, |&prev| dist2(prev, p) > 0.25) {
+            dedup.push(p);
+        }
+    }
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(dedup.len());
+    for p in dedup {
+        while out.len() >= 2 {
+            let a = out[out.len() - 2];
+            let b = out[out.len() - 1];
+            let abx = b.0 - a.0;
+            let aby = b.1 - a.1;
+            let bpx = p.0 - b.0;
+            let bpy = p.1 - b.1;
+            let col_x = abx.abs() < 0.5 && bpx.abs() < 0.5 && aby * bpy >= 0.0;
+            let col_y = aby.abs() < 0.5 && bpy.abs() < 0.5 && abx * bpx >= 0.0;
+            if col_x || col_y {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        if out.last().map_or(true, |&prev| dist2(prev, p) > 0.25) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn finalize_ortho(ei: usize, s_side: Side, t_side: Side, pts: Vec<(f32, f32)>) -> RoutedEdge {
+    let (samples, cum_len, total_len, bounds) = sample_polyline(&pts);
+    let n = pts.len();
+    let end_angle = if n >= 2 {
+        (pts[n - 1].1 - pts[n - 2].1).atan2(pts[n - 1].0 - pts[n - 2].0)
+    } else {
+        0.0
+    };
+    let start_angle = if n >= 2 {
+        (pts[0].1 - pts[1].1).atan2(pts[0].0 - pts[1].0)
+    } else {
+        0.0
+    };
+    RoutedEdge {
+        edge_idx: ei,
+        s_side,
+        t_side,
+        is_ortho: true,
+        control_pts: pts,
+        samples,
+        cum_len,
+        total_len,
+        bounds,
+        start_angle,
+        end_angle,
+    }
+}
+
+fn finalize_cubic(ei: usize, s_side: Side, t_side: Side, pts: Vec<(f32, f32)>) -> RoutedEdge {
+    let mut samples = Vec::new();
+    let segs = (pts.len().saturating_sub(1)) / 3;
+    for s in 0..segs {
+        let p0 = pts[s * 3];
+        let c1 = pts[s * 3 + 1];
+        let c2 = pts[s * 3 + 2];
+        let p3 = pts[s * 3 + 3];
+        let approx_len =
+            dist2(p0, c1).sqrt() + dist2(c1, c2).sqrt() + dist2(c2, p3).sqrt();
+        let sub = ((approx_len / 18.0).ceil() as usize).clamp(6, 28);
+        let start_k = usize::from(s > 0);
+        for k in start_k..=sub {
+            samples.push(eval_cubic(p0, c1, c2, p3, k as f32 / sub as f32));
+        }
+    }
+    let (cum_len, total_len) = cumulative_lengths(&samples);
+    let bounds = points_bounds(&samples);
+    let n = samples.len();
+    let end_angle = if n >= 2 {
+        (samples[n - 1].1 - samples[n - 2].1).atan2(samples[n - 1].0 - samples[n - 2].0)
+    } else {
+        0.0
+    };
+    let start_angle = if n >= 2 {
+        (samples[0].1 - samples[1].1).atan2(samples[0].0 - samples[1].0)
+    } else {
+        0.0
+    };
+    RoutedEdge {
+        edge_idx: ei,
+        s_side,
+        t_side,
+        is_ortho: false,
+        control_pts: pts,
+        samples,
+        cum_len,
+        total_len,
+        bounds,
+        start_angle,
+        end_angle,
+    }
+}
+
+fn sample_polyline(pts: &[(f32, f32)]) -> (Vec<(f32, f32)>, Vec<f32>, f32, Rect) {
+    let mut samples = Vec::with_capacity(pts.len() * 4);
+    for (i, w) in pts.windows(2).enumerate() {
+        let d = dist2(w[0], w[1]).sqrt();
+        let steps = ((d / 18.0).ceil() as usize).clamp(1, 24);
+        let start = usize::from(i > 0);
+        for k in start..=steps {
+            let t = k as f32 / steps as f32;
+            samples.push((w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t));
+        }
+    }
+    if samples.is_empty() && !pts.is_empty() {
+        samples.push(pts[0]);
+    }
+    let (cum_len, total_len) = cumulative_lengths(&samples);
+    let bounds = points_bounds(&samples);
+    (samples, cum_len, total_len, bounds)
+}
+
+fn points_bounds(pts: &[(f32, f32)]) -> Rect {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in pts {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if min_x.is_finite() {
+        Rect::new(min_x, min_y, max_x, max_y)
+    } else {
+        Rect::new(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+fn cumulative_lengths(pts: &[(f32, f32)]) -> (Vec<f32>, f32) {
+    let mut cum = Vec::with_capacity(pts.len());
+    let mut total = 0.0f32;
+    for (i, &p) in pts.iter().enumerate() {
+        if i > 0 {
+            total += dist2(pts[i - 1], p).sqrt();
+        }
+        cum.push(total);
+    }
+    (cum, total)
+}
+
+#[inline]
+pub fn eval_cubic(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    let b0 = uu * u;
+    let b1 = 3.0 * uu * t;
+    let b2 = 3.0 * u * tt;
+    let b3 = tt * t;
+    (
+        b0 * p0.0 + b1 * c1.0 + b2 * c2.0 + b3 * p3.0,
+        b0 * p0.1 + b1 * c1.1 + b2 * c2.1 + b3 * p3.1,
+    )
+}
+
+#[inline]
+fn dist2(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    dx * dx + dy * dy
+}
+
+#[inline]
+fn dist_point_to_rect(x: f32, y: f32, r: Rect) -> f32 {
+    let dx = (r.min_x - x).max(0.0).max(x - r.max_x);
+    let dy = (r.min_y - y).max(0.0).max(y - r.max_y);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn nearest_idx(sorted: &[f32], val: f32) -> usize {
+    match sorted.binary_search_by(|v| v.partial_cmp(&val).unwrap_or(Ordering::Equal)) {
+        Ok(i) => i,
+        Err(i) => {
+            if i == 0 {
+                0
+            } else if i >= sorted.len() {
+                sorted.len() - 1
+            } else if (sorted[i] - val).abs() < (val - sorted[i - 1]).abs() {
+                i
+            } else {
+                i - 1
+            }
+        }
+    }
+}
+
+/// Liang-Barsky exact segment-vs-AABB intersection check.
+pub fn segment_intersects_rect(ax: f32, ay: f32, bx: f32, by: f32, r: Rect) -> bool {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [
+        (-dx, ax - r.min_x),
+        (dx, r.max_x - ax),
+        (-dy, ay - r.min_y),
+        (dy, r.max_y - ay),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-6 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}

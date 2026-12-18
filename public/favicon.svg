@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Bebou Topo</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#EFE3FF"/>
+      <stop offset="1" stop-color="#FFC9DE"/>
+    </linearGradient>
+    <radialGradient id="hub" cx="0.4" cy="0.3" r="0.82">
+      <stop offset="0" stop-color="#FFEB85"/>
+      <stop offset="0.55" stop-color="#FFD23F"/>
+      <stop offset="1" stop-color="#F7A21B"/>
+    </radialGradient>
+    <linearGradient id="sat" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EADDF4"/>
+    </linearGradient>
+    <radialGradient id="blush">
+      <stop offset="0" stop-color="#FF6F9C" stop-opacity="0.72"/>
+      <stop offset="1" stop-color="#FF6F9C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="eye" cx="0.5" cy="0.35" r="0.75">
+      <stop offset="0" stop-color="#5A3418"/>
+      <stop offset="1" stop-color="#2A1608"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+
+  <!-- soft shadow -->
+  <ellipse cx="256" cy="436" rx="156" ry="20" fill="#B46AA0" opacity="0.2"/>
+
+  <!-- curved topology links -->
+  <g fill="none" stroke="#8A4B12" stroke-width="14" stroke-linecap="round">
+    <path d="M196 226 Q130 180 120 128"/>
+    <path d="M326 226 Q390 186 398 134"/>
+    <path d="M276 350 Q332 390 388 380"/>
+  </g>
+
+  <!-- satellite nodes -->
+  <g>
+    <circle cx="118" cy="122" r="44" fill="#8A4B12"/>
+    <circle cx="118" cy="122" r="36" fill="url(#sat)"/>
+    <circle cx="118" cy="122" r="11" fill="#D3336A"/>
+
+    <circle cx="398" cy="130" r="40" fill="#8A4B12"/>
+    <circle cx="398" cy="130" r="32" fill="url(#sat)"/>
+    <circle cx="398" cy="130" r="10" fill="#326CE5"/>
+
+    <circle cx="392" cy="378" r="38" fill="#8A4B12"/>
+    <circle cx="392" cy="378" r="30" fill="url(#sat)"/>
+    <circle cx="392" cy="378" r="9" fill="#17754A"/>
+  </g>
+
+  <!-- central Bebou hub node -->
+  <rect x="122" y="160" width="244" height="222" rx="76" fill="#C47412"/>
+  <rect x="128" y="166" width="232" height="210" rx="70" fill="url(#hub)"/>
+  <ellipse cx="204" cy="200" rx="56" ry="20" fill="#fff" opacity="0.32" transform="rotate(-14 204 200)"/>
+
+  <!-- cheeks -->
+  <ellipse cx="174" cy="296" rx="34" ry="22" fill="url(#blush)"/>
+  <ellipse cx="314" cy="296" rx="34" ry="22" fill="url(#blush)"/>
+
+  <!-- eyes -->
+  <ellipse cx="206" cy="264" rx="24" ry="27" fill="url(#eye)"/>
+  <ellipse cx="282" cy="264" rx="24" ry="27" fill="url(#eye)"/>
+  <circle cx="197" cy="253" r="9" fill="#fff"/>
+  <circle cx="273" cy="253" r="9" fill="#fff"/>
+  <circle cx="215" cy="272" r="4.5" fill="#fff"/>
+  <circle cx="291" cy="272" r="4.5" fill="#fff"/>
+
+  <!-- mouth -->
+  <path d="M232 308 q6 -9 12 0 q6 -9 12 0" fill="none" stroke="#8A4B12" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
