@@ -932,6 +932,119 @@ export function stripBebouPosTags(source: string, syntax: DiagramSyntax = 'd2'):
 }
 
 /**
+ * Parse all `@bebou pos` comment tags from D2 or Mermaid source, respecting multiline
+ * quoted strings and last-tag-wins semantics.
+ */
+export function parseBebouPosTags(
+  source: string,
+  syntax: DiagramSyntax = detectDiagramSyntax(source)
+): PinnedNodePosition[] {
+  const prefixLen = commentPrefix(syntax).length;
+  const quoteState: QuoteState = { inDouble: false, inSingle: false };
+  const byId = new Map<string, PinnedNodePosition>();
+
+  for (const line of source.split(/\r?\n/)) {
+    const commentStart = findCommentStart(line, syntax, quoteState);
+    if (commentStart < 0) continue;
+    const pos = parseBebouPosTag(line.slice(commentStart + prefixLen));
+    if (!pos) continue;
+    const id = syntax === 'd2' ? normalizeD2TagId(pos.id) : pos.id;
+    byId.set(id, { id, x: pos.x, y: pos.y });
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * Return `@bebou pos` tags whose node ID does not match any leaf node ID in the parsed graph.
+ */
+export function findStaleBebouPosTags(
+  source: string,
+  leafNodeIds: Iterable<string>,
+  syntax: DiagramSyntax = detectDiagramSyntax(source)
+): PinnedNodePosition[] {
+  const validIds = new Set<string>(leafNodeIds);
+  return parseBebouPosTags(source, syntax).filter((entry) => !validIds.has(entry.id));
+}
+
+/**
+ * Rebind a stale `@bebou pos <staleId>: x,y` tag onto `targetId` at the saved coordinates.
+ * Replaces any existing `@bebou pos` tag on `targetId` while preserving all other pins,
+ * config tags, unknown `@bebou` tags, and ordinary comments.
+ */
+export function rebindBebouPosTag(
+  source: string,
+  staleId: string,
+  targetId: string,
+  syntax: DiagramSyntax = detectDiagramSyntax(source)
+): string {
+  const cleanTarget = targetId.trim();
+  if (!cleanTarget || /[\r\n]/.test(cleanTarget)) return source;
+
+  const normStale = syntax === 'd2' ? normalizeD2TagId(staleId.trim()) : staleId.trim();
+  const normTarget = syntax === 'd2' ? normalizeD2TagId(cleanTarget) : cleanTarget;
+  if (!normStale || normStale === normTarget) return source;
+
+  const allPos = parseBebouPosTags(source, syntax);
+  const staleEntry = allPos.find((entry) => entry.id === normStale);
+  if (!staleEntry) return source;
+
+  const nextPinned: PinnedNodePosition[] = [];
+  let inserted = false;
+  for (const entry of allPos) {
+    if (entry.id === normStale || entry.id === normTarget) {
+      if (!inserted) {
+        nextPinned.push({ id: cleanTarget, x: staleEntry.x, y: staleEntry.y });
+        inserted = true;
+      }
+      continue;
+    }
+    nextPinned.push(entry);
+  }
+  return syncBebouPosTags(source, nextPinned, syntax);
+}
+
+/**
+ * Synchronize live pinned node positions in `source` while preserving any stale
+ * `@bebou pos` tags (IDs not in `leafNodeIds`) so dragging/pinning unrelated nodes
+ * never silently discards orphaned pins before the user can rebind or remove them.
+ */
+export function syncLiveBebouPosTags(
+  source: string,
+  pinned: readonly PinnedNodePosition[],
+  leafNodeIds: Iterable<string>,
+  syntax: DiagramSyntax = detectDiagramSyntax(source)
+): string {
+  const stale = findStaleBebouPosTags(source, leafNodeIds, syntax);
+  if (stale.length === 0) {
+    return syncBebouPosTags(source, pinned, syntax);
+  }
+  return syncBebouPosTags(source, [...pinned, ...stale], syntax);
+}
+
+/**
+ * Remove specific `@bebou pos` tags by node ID while preserving all other `@bebou pos`
+ * tags, config tags, unknown `@bebou` tags, and ordinary comments.
+ */
+export function removeBebouPosTags(
+  source: string,
+  idsToRemove: Iterable<string>,
+  syntax: DiagramSyntax = detectDiagramSyntax(source)
+): string {
+  const dropSet = new Set<string>();
+  for (const rawId of idsToRemove) {
+    const clean = rawId.trim();
+    if (!clean) continue;
+    dropSet.add(syntax === 'd2' ? normalizeD2TagId(clean) : clean);
+  }
+  if (dropSet.size === 0) return source;
+
+  const allPos = parseBebouPosTags(source, syntax);
+  const remaining = allPos.filter((entry) => !dropSet.has(entry.id));
+  if (remaining.length === allPos.length) return source;
+  return syncBebouPosTags(source, remaining, syntax);
+}
+
+/**
  * Synchronize non-default `@bebou` config tags (theme, style, preset, force params, class colors)
  * in `source`, leaving `@bebou pos` tags, unknown `@bebou` tags, and ordinary comments untouched.
  */

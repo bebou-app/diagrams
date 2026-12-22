@@ -4,15 +4,20 @@ import {
   collectPinnedPositions,
   detectDiagramSyntax,
   emptyParsedBebouConfig,
+  findStaleBebouPosTags,
   formatBebouPosTag,
   normalizeBebouColorValue,
   parseBebouConfig,
   parseBebouPosTag,
+  parseBebouPosTags,
   parsedConfigFromLive,
+  rebindBebouPosTag,
+  removeBebouPosTags,
   resolveConfigFromTags,
   stripBebouPosTags,
   syncBebouConfigTags,
   syncBebouPosTags,
+  syncLiveBebouPosTags,
   type BebouDiagramConfig,
 } from './bebouTags';
 import { FORCE_PRESETS } from './themes';
@@ -493,5 +498,240 @@ describe('full @bebou diagram-as-code config tags', () => {
     const afterUnpin = stripBebouPosTags(withPos, 'mermaid');
     expect(afterUnpin).toBe(withCfg);
     expect(syncBebouConfigTags(afterUnpin, makeDefaultConfig(), 'mermaid')).toBe(mmd);
+  });
+});
+
+describe('stale @bebou pos detection, explicit rebind, and prune', () => {
+  const K8S_D2 = [
+    'api: API Service',
+    'redis_cache: Redis Cache',
+    'db: Postgres',
+    'api -> redis_cache: TCP',
+    'api -> db: SQL',
+    '',
+    '# @bebou theme: swiss',
+    '# @bebou pos api: -180,40',
+    '# @bebou pos redis: 240,-120',
+    '# @bebou pos legacy_worker: 310,95',
+  ].join('\n');
+
+  it('detects stale @bebou pos tags in D2 and Mermaid while excluding valid leaf IDs and quoted text', () => {
+    const staleD2 = findStaleBebouPosTags(K8S_D2, ['api', 'redis_cache', 'db'], 'd2');
+    expect(staleD2).toEqual([
+      { id: 'redis', x: 240, y: -120 },
+      { id: 'legacy_worker', x: 310, y: 95 },
+    ]);
+
+    // When all pins match leaf node IDs, returns empty list
+    expect(findStaleBebouPosTags(K8S_D2, ['api', 'redis', 'legacy_worker'], 'd2')).toEqual([]);
+
+    // Mermaid: detects stale pins, ignores multiline quoted labels and last-tag-wins
+    const mmd = [
+      'flowchart LR',
+      '  api["API',
+      '%% @bebou pos ghost: 1,2',
+      'Service"] --> cache_v2[(Redis)]',
+      '',
+      '%% @bebou pos api: -100,20',
+      '%% @bebou pos cache_v1: 10,20',
+      '%% @bebou pos cache_v1: 185,-64',
+    ].join('\n');
+    expect(parseBebouPosTags(mmd, 'mermaid')).toEqual([
+      { id: 'api', x: -100, y: 20 },
+      { id: 'cache_v1', x: 185, y: -64 },
+    ]);
+    expect(findStaleBebouPosTags(mmd, ['api', 'cache_v2'], 'mermaid')).toEqual([
+      { id: 'cache_v1', x: 185, y: -64 },
+    ]);
+  });
+
+  it('rebinds a stale pin onto an explicit target ID preserving exact coordinates and other tags', () => {
+    const rebound = rebindBebouPosTag(K8S_D2, 'redis', 'redis_cache', 'd2');
+    expect(rebound).toBe(
+      [
+        'api: API Service',
+        'redis_cache: Redis Cache',
+        'db: Postgres',
+        'api -> redis_cache: TCP',
+        'api -> db: SQL',
+        '',
+        '# @bebou theme: swiss',
+        '# @bebou pos api: -180,40',
+        '# @bebou pos legacy_worker: 310,95',
+        '# @bebou pos redis_cache: 240,-120',
+      ].join('\n')
+    );
+
+    // Rebinding onto a target that is ALREADY pinned replaces target coordinates without duplicates
+    const reboundOverExisting = rebindBebouPosTag(K8S_D2, 'redis', 'api', 'd2');
+    expect(reboundOverExisting).toBe(
+      [
+        'api: API Service',
+        'redis_cache: Redis Cache',
+        'db: Postgres',
+        'api -> redis_cache: TCP',
+        'api -> db: SQL',
+        '',
+        '# @bebou theme: swiss',
+        '# @bebou pos api: 240,-120',
+        '# @bebou pos legacy_worker: 310,95',
+      ].join('\n')
+    );
+
+    // Mermaid rebind preserves %% prefix and exact coordinates
+    const mmd = [
+      'flowchart LR',
+      '  api --> cache_v2',
+      '',
+      '%% @bebou theme: paper',
+      '%% @bebou pos cache_v1: 185,-64',
+    ].join('\n');
+    expect(rebindBebouPosTag(mmd, 'cache_v1', 'cache_v2', 'mermaid')).toBe(
+      [
+        'flowchart LR',
+        '  api --> cache_v2',
+        '',
+        '%% @bebou theme: paper',
+        '%% @bebou pos cache_v2: 185,-64',
+      ].join('\n')
+    );
+
+    // Unknown stale ID or empty/invalid target is a safe no-op
+    expect(rebindBebouPosTag(K8S_D2, 'missing', 'redis_cache', 'd2')).toBe(K8S_D2);
+    expect(rebindBebouPosTag(K8S_D2, 'redis', '   ', 'd2')).toBe(K8S_D2);
+    expect(rebindBebouPosTag(K8S_D2, 'redis', 'bad\nid', 'd2')).toBe(K8S_D2);
+  });
+
+  it('removes a single stale pin or all stale pins without touching valid pins or config tags', () => {
+    const dropOne = removeBebouPosTags(K8S_D2, ['redis'], 'd2');
+    expect(dropOne).toBe(
+      [
+        'api: API Service',
+        'redis_cache: Redis Cache',
+        'db: Postgres',
+        'api -> redis_cache: TCP',
+        'api -> db: SQL',
+        '',
+        '# @bebou theme: swiss',
+        '# @bebou pos api: -180,40',
+        '# @bebou pos legacy_worker: 310,95',
+      ].join('\n')
+    );
+
+    const dropAllStale = removeBebouPosTags(K8S_D2, ['redis', 'legacy_worker'], 'd2');
+    expect(dropAllStale).toBe(
+      [
+        'api: API Service',
+        'redis_cache: Redis Cache',
+        'db: Postgres',
+        'api -> redis_cache: TCP',
+        'api -> db: SQL',
+        '',
+        '# @bebou theme: swiss',
+        '# @bebou pos api: -180,40',
+      ].join('\n')
+    );
+
+    // Removing an ID not present in source is a no-op
+    expect(removeBebouPosTags(K8S_D2, ['does_not_exist'], 'd2')).toBe(K8S_D2);
+  });
+
+  it('handles quoted/spaced D2 IDs, inline stale tags, CRLF endings, and preserves stale pins during live pin sync', () => {
+    // (a) Quoted and spaced D2 node IDs
+    const quotedD2 = [
+      'aws: AWS {',
+      '  "API Gateway": {',
+      '    cache_v2: Cache',
+      '  }',
+      '}',
+      '',
+      '# @bebou pos "aws"."eks.redis": 140,-80',
+      '# @bebou pos "API Gateway".old_node: 20,30',
+    ].join('\n');
+    expect(findStaleBebouPosTags(quotedD2, ['aws.API Gateway.cache_v2'], 'd2')).toEqual([
+      { id: 'aws.eks.redis', x: 140, y: -80 },
+      { id: 'API Gateway.old_node', x: 20, y: 30 },
+    ]);
+    const reboundQuoted = rebindBebouPosTag(
+      quotedD2,
+      '"aws"."eks.redis"',
+      'aws.API Gateway.cache_v2',
+      'd2'
+    );
+    expect(reboundQuoted).toContain('# @bebou pos aws.API Gateway.cache_v2: 140,-80');
+    expect(reboundQuoted).not.toContain('eks.redis');
+    expect(reboundQuoted).toContain('# @bebou pos API Gateway.old_node: 20,30');
+
+    // (b) Inline stale tags preserve the D2 statement on remove and rebind
+    const inlineD2 = [
+      'a: Alpha # @bebou pos old_a: 10,20',
+      'b: Beta # regular inline comment',
+      'a -> b',
+    ].join('\n');
+    expect(removeBebouPosTags(inlineD2, ['old_a'], 'd2')).toBe(
+      ['a: Alpha', 'b: Beta # regular inline comment', 'a -> b'].join('\n')
+    );
+    expect(rebindBebouPosTag(inlineD2, 'old_a', 'a', 'd2')).toBe(
+      ['a: Alpha', 'b: Beta # regular inline comment', 'a -> b', '', '# @bebou pos a: 10,20'].join(
+        '\n'
+      )
+    );
+
+    // (c) CRLF + trailing newline preservation on rebind and remove
+    const crlfD2 = [
+      'api: API',
+      'redis_cache: Redis',
+      'api -> redis_cache',
+      '',
+      '# @bebou pos redis: 210,-95',
+      '',
+    ].join('\r\n');
+    expect(rebindBebouPosTag(crlfD2, 'redis', 'redis_cache', 'd2')).toBe(
+      [
+        'api: API',
+        'redis_cache: Redis',
+        'api -> redis_cache',
+        '',
+        '# @bebou pos redis_cache: 210,-95',
+        '',
+      ].join('\r\n')
+    );
+    expect(removeBebouPosTags(crlfD2, ['redis'], 'd2')).toBe(
+      ['api: API', 'redis_cache: Redis', 'api -> redis_cache', ''].join('\r\n')
+    );
+
+    // (d) Syncing live pinned nodes preserves existing stale pins untouched
+    const withLiveAndStale = [
+      'api: API',
+      'redis_cache: Redis',
+      'db: Postgres',
+      'api -> redis_cache',
+      'api -> db',
+      '',
+      '# @bebou pos api: -180,40',
+      '# @bebou pos redis: 240,-120',
+    ].join('\n');
+    const afterDragLive = syncLiveBebouPosTags(
+      withLiveAndStale,
+      [
+        { id: 'api', x: -120, y: 55 },
+        { id: 'db', x: 300, y: 80 },
+      ],
+      ['api', 'redis_cache', 'db'],
+      'd2'
+    );
+    expect(afterDragLive).toBe(
+      [
+        'api: API',
+        'redis_cache: Redis',
+        'db: Postgres',
+        'api -> redis_cache',
+        'api -> db',
+        '',
+        '# @bebou pos api: -120,55',
+        '# @bebou pos redis: 240,-120',
+        '# @bebou pos db: 300,80',
+      ].join('\n')
+    );
   });
 });

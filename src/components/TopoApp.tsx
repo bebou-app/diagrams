@@ -2,17 +2,21 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HelpMenu from '@/components/HelpMenu';
+import StalePinBanner from '@/components/StalePinBanner';
 import {
   DEFAULT_BEBOU_CONFIG,
   collectPinnedPositions,
   detectDiagramSyntax,
   emptyParsedBebouConfig,
+  findStaleBebouPosTags,
   parseBebouConfig,
   parsedConfigFromLive,
+  rebindBebouPosTag,
+  removeBebouPosTags,
   resolveConfigFromTags,
   stripBebouPosTags,
   syncBebouConfigTags,
-  syncBebouPosTags,
+  syncLiveBebouPosTags,
   type BebouDiagramConfig,
   type ParsedBebouConfig,
   type PinnedNodePosition,
@@ -94,12 +98,16 @@ export default function TopoApp() {
   const [panelOpen, setPanelOpen] = useState(true);
   const [embedMode, setEmbedMode] = useState(false);
   const [metaState, setMetaState] = useState<GraphMetadata>({ nodes: [], groups: [], edges: [], warnings: [] });
+  const [loadedSource, setLoadedSource] = useState<string>('');
   const [status, setStatus] = useState<string>('Loading…');
   const [warnings, setWarnings] = useState<string[]>([]);
   const [hudText, setHudText] = useState('0 nodes · 0 edges');
   const [zoomPct, setZoomPct] = useState(100);
   const [pinnedCount, setPinnedCount] = useState(0);
+  const [pinnedIds, setPinnedIds] = useState<ReadonlySet<string>>(() => new Set());
 
+  const d2TextRef = useRef<string>(d2Text);
+  d2TextRef.current = d2Text;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const legendRef = useRef<HTMLElement | null>(null);
@@ -266,31 +274,39 @@ export default function TopoApp() {
   }, []);
 
   const countPinned = useCallback((geom: FrameGeometry) => {
-    let c = 0;
-    for (let i = 4; i < geom.nodes.length; i += 5) {
-      if (geom.nodes[i] > 0.5) c++;
-    }
-    setPinnedCount(c);
+    const pinned = collectPinnedPositions(metaRef.current, geom);
+    setPinnedCount(pinned.length);
+    setPinnedIds(new Set(pinned.map((p) => p.id)));
   }, []);
 
   const syncPinnedTagsToSource = useCallback((geom: FrameGeometry) => {
     const meta = metaRef.current;
     const syntax = meta.syntax === 'mermaid' ? 'mermaid' : 'd2';
     const pinned = collectPinnedPositions(meta, geom);
-    setD2Text((prev) => {
-      const next = syncBebouPosTags(prev, pinned, syntax);
-      return next === prev ? prev : next;
-    });
+    const prev = d2TextRef.current;
+    const next = syncLiveBebouPosTags(
+      prev,
+      pinned,
+      meta.nodes.map((n) => n.id),
+      syntax
+    );
+    if (next !== prev) {
+      d2TextRef.current = next;
+      setD2Text(next);
+      setLoadedSource(next);
+    }
   }, []);
 
   const syncConfigTagsToSource = useCallback((nextConfig: BebouDiagramConfig) => {
     configRef.current = nextConfig;
     appliedTagsRef.current = parsedConfigFromLive(nextConfig);
-    setD2Text((prev) => {
-      const syntax = detectDiagramSyntax(prev);
-      const next = syncBebouConfigTags(prev, nextConfig, syntax);
-      return next === prev ? prev : next;
-    });
+    const prev = d2TextRef.current;
+    const syntax = detectDiagramSyntax(prev);
+    const next = syncBebouConfigTags(prev, nextConfig, syntax);
+    if (next !== prev) {
+      d2TextRef.current = next;
+      setD2Text(next);
+    }
   }, []);
 
   const applyResolvedConfigToState = useCallback((prevCfg: BebouDiagramConfig, nextCfg: BebouDiagramConfig) => {
@@ -381,6 +397,7 @@ export default function TopoApp() {
         nextCfg.classOverrides
       ).colorByKey;
       setMetaState(meta);
+      setLoadedSource(source);
       syncSizesToEngine(engine, meta, nextCfg.card, nextCfg.sketch);
       if (opts?.settleTicks !== undefined && opts.settleTicks > 0) {
         settleEngineLayout(engine, opts.settleTicks);
@@ -470,6 +487,7 @@ export default function TopoApp() {
         if (urlParams.source !== null) {
           const matched = EXAMPLES.find((e) => e.d2 === urlParams.source);
           setExampleId(matched ? matched.id : '');
+          d2TextRef.current = urlParams.source;
           setD2Text(urlParams.source);
           const meta = loadSource(urlParams.source, false, undefined, undefined, {
             themeOverride: urlParams.theme ?? undefined,
@@ -507,6 +525,7 @@ export default function TopoApp() {
             pendingEditRef.current = null;
             const matched = EXAMPLES.find((e) => e.d2 === source);
             setExampleId(matched ? matched.id : '');
+            d2TextRef.current = source;
             setD2Text(source);
             const meta = loadSource(source, Boolean(opts?.preservePositions), undefined, undefined, {
               themeOverride: urlThemeRef.current ?? undefined,
@@ -664,6 +683,7 @@ export default function TopoApp() {
   }, [loadSource]);
 
   const handleD2Change = (next: string) => {
+    d2TextRef.current = next;
     setD2Text(next);
     const matched = EXAMPLES.find((e) => e.d2 === next);
     setExampleId(matched ? matched.id : '');
@@ -688,6 +708,7 @@ export default function TopoApp() {
     pendingEditRef.current = null;
     setOpenPicker(null);
     setExampleId(id);
+    d2TextRef.current = ex.d2;
     setD2Text(ex.d2);
     setLegendShowAll(false);
     if (engineRef.current) {
@@ -901,10 +922,14 @@ export default function TopoApp() {
     engine.scramble((Date.now() & 0xffffffff) >>> 0);
     geomRef.current = engine.snapshot();
     setPinnedCount(0);
-    setD2Text((prev) => {
-      const next = stripBebouPosTags(prev, syntax);
-      return next === prev ? prev : next;
-    });
+    setPinnedIds(new Set());
+    const prev = d2TextRef.current;
+    const next = stripBebouPosTags(prev, syntax);
+    if (next !== prev) {
+      d2TextRef.current = next;
+      setD2Text(next);
+      setLoadedSource(next);
+    }
     userCameraMovedRef.current = false;
     autoFitFramesRef.current = 45;
     fitView();
@@ -918,11 +943,59 @@ export default function TopoApp() {
     engine.unpinAll();
     geomRef.current = engine.snapshot();
     setPinnedCount(0);
-    setD2Text((prev) => {
-      const next = stripBebouPosTags(prev, syntax);
-      return next === prev ? prev : next;
-    });
+    setPinnedIds(new Set());
+    const prev = d2TextRef.current;
+    const next = stripBebouPosTags(prev, syntax);
+    if (next !== prev) {
+      d2TextRef.current = next;
+      setD2Text(next);
+      setLoadedSource(next);
+    }
     dirtyRenderRef.current = true;
+  };
+
+  const handleRebindStalePin = (staleId: string, targetId: string) => {
+    flushPendingEdit();
+    const current = d2TextRef.current;
+    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(current);
+    const nextSource = rebindBebouPosTag(current, staleId, targetId, syntax);
+    if (nextSource === current) return;
+    const matched = EXAMPLES.find((e) => e.d2 === nextSource);
+    setExampleId(matched ? matched.id : '');
+    d2TextRef.current = nextSource;
+    setD2Text(nextSource);
+    loadSource(nextSource, true);
+  };
+
+  const handleRemoveStalePin = (staleId: string) => {
+    flushPendingEdit();
+    const current = d2TextRef.current;
+    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(current);
+    const nextSource = removeBebouPosTags(current, [staleId], syntax);
+    if (nextSource === current) return;
+    const matched = EXAMPLES.find((e) => e.d2 === nextSource);
+    setExampleId(matched ? matched.id : '');
+    d2TextRef.current = nextSource;
+    setD2Text(nextSource);
+    setLoadedSource(nextSource);
+  };
+
+  const handleRemoveAllStalePins = () => {
+    flushPendingEdit();
+    if (stalePins.length === 0) return;
+    const current = d2TextRef.current;
+    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(current);
+    const nextSource = removeBebouPosTags(
+      current,
+      stalePins.map((p) => p.id),
+      syntax
+    );
+    if (nextSource === current) return;
+    const matched = EXAMPLES.find((e) => e.d2 === nextSource);
+    setExampleId(matched ? matched.id : '');
+    d2TextRef.current = nextSource;
+    setD2Text(nextSource);
+    setLoadedSource(nextSource);
   };
 
   // Pointer & Wheel Interaction (pan, zoom, live node drag + reflow, group drag, double-click pin)
@@ -1218,6 +1291,15 @@ export default function TopoApp() {
     ? classPalette.entries.find((e) => e.cls === openPicker.cls) ?? null
     : null;
   const syntaxLabel = metaState.syntax === 'mermaid' ? 'Mermaid' : 'D2';
+  const stalePins = useMemo(() => {
+    if (!loadedSource) return [];
+    const syntax = metaState.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(loadedSource);
+    return findStaleBebouPosTags(
+      loadedSource,
+      metaState.nodes.map((n) => n.id),
+      syntax
+    );
+  }, [loadedSource, metaState]);
   const hiddenLegendCount =
     !legendShowAll && legendData.colors.length > LEGEND_INLINE_LIMIT
       ? legendData.colors.length - LEGEND_INLINE_LIMIT
@@ -1480,6 +1562,17 @@ export default function TopoApp() {
 
           {!embedMode && (
             <>
+              {stalePins.length > 0 && (
+                <StalePinBanner
+                  stalePins={stalePins}
+                  nodes={metaState.nodes}
+                  pinnedIds={pinnedIds}
+                  onRebind={handleRebindStalePin}
+                  onRemove={handleRemoveStalePin}
+                  onRemoveAll={handleRemoveAllStalePins}
+                />
+              )}
+
               <div
                 className="hud"
                 style={{
