@@ -283,7 +283,7 @@ fn load_manifest() -> Vec<ManifestEntry> {
             expected_classes: get_str_arr("expected_classes"),
         });
     }
-    assert_eq!(out.len(), 18, "expected all 18 fixtures in manifest.json");
+    assert_eq!(out.len(), 19, "expected all 19 fixtures in manifest.json");
     out
 }
 
@@ -1097,7 +1097,8 @@ fn all_18_fixtures_pre_render_invariants_and_metrics() {
         }
 
         // 2-8. Geometric, crossing, port, flow, compactness invariants
-        let is_large = entry.file == "13_large_mesh_60.d2";
+        let is_large = entry.file == "13_large_mesh_60.d2"
+            || entry.file == "19_ecosystem_scale_stress.d2";
         let (metrics, geo_issues) =
             check_geometry_invariants(&entry.file, &eng, is_large, entry.preset);
         for msg in geo_issues {
@@ -1133,8 +1134,19 @@ fn all_18_fixtures_pre_render_invariants_and_metrics() {
             "10_high_classes_24.d2" => 10,
             "16_crossing_stress.d2" => 12,
             "13_large_mesh_60.d2" => 40,
+            "19_ecosystem_scale_stress.d2" => 50,
             _ => 8,
         };
+        if entry.file == "19_ecosystem_scale_stress.d2" {
+            let aspect = metrics.span_w.max(metrics.span_h)
+                / metrics.span_w.min(metrics.span_h).max(1.0);
+            if metrics.span_w >= 4200.0 || metrics.span_h >= 3000.0 || aspect > 2.2 {
+                failures.push(format!(
+                    "[{}] compound scale/aspect regression: {:.0}x{:.0} (aspect {:.2}:1 > 2.2)",
+                    entry.file, metrics.span_w, metrics.span_h, aspect
+                ));
+            }
+        }
         if metrics.crossings > max_crossings {
             failures.push(format!(
                 "[{}] crossings {} exceeded ceiling {}",

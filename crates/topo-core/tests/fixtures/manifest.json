@@ -219,5 +219,17 @@
     "expected_classes": ["anchor", "network", "rpc", "data", "event"],
     "tags": ["blueprint", "card-icon", "curved", "bebou-tags", "planar"],
     "notes": "Tests # @bebou theme: blueprint, # @bebou card: icon, # @bebou routing: curved, and # @bebou legend: on. Expects square icon-dominant card dimensions, blueprint line grid, and curved Bezier edges."
+  },
+  {
+    "file": "19_ecosystem_scale_stress.d2",
+    "syntax": "d2",
+    "preset": 1,
+    "routing": 0,
+    "expected_min_nodes": 66,
+    "expected_min_edges": 67,
+    "expected_min_groups": 14,
+    "expected_classes": ["anchor", "core-pub", "priv-store", "worker", "bridge", "call", "handoff", "deploy"],
+    "tags": ["large", "barnes-hut", "nested", "clustered", "stress", "hub-fanout", "bidirectional", "bebou-tags"],
+    "notes": "Completely anonymized synthetic 66-node, 14-group (6 root + 8 nested), 67-edge compound ecosystem stress fixture with tight @bebou force params (repulsion=800, edge-length=85, group-tightness=0.7, group-gap=36, flow-gravity=0, edge-clearance=0), 7 custom class strokes, 20-edge hub fanout into studio_ops.agents, 12 dashed bridge edges, 12 deploy fan-in edges, and 1 bidirectional (<->) link."
   }
 ]

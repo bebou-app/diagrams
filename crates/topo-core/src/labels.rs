@@ -66,15 +66,64 @@ pub fn solve_labels(
     let raw_nodes: Vec<Rect> = (0..graph.leaves.len())
         .map(|i| layout.node_rect(i))
         .collect();
+    let raw_headers: Vec<Rect> = layout
+        .group_headers
+        .iter()
+        .copied()
+        .filter(|h| h.width() > 0.0)
+        .collect();
     let node_obs: Vec<Rect> = raw_nodes
         .iter()
         .map(|r| r.expand(10.0, 12.0))
         .collect();
-    let header_obs: Vec<Rect> = layout
-        .group_headers
+    let header_obs: Vec<Rect> = raw_headers
         .iter()
-        .filter(|h| h.width() > 0.0)
         .map(|h| h.expand(7.0, 6.0))
+        .collect();
+
+    // Precompute smallest containing (LCA) group box for internal edges so internal edge labels
+    // never escape their own domain box with long detached leaders piercing group headers!
+    let edge_lca_box: Vec<Option<Rect>> = graph
+        .edges
+        .iter()
+        .map(|e| {
+            let mut u_anc = Vec::new();
+            let mut cur = graph.leaves[e.from].parent;
+            while let Some(pg) = cur {
+                u_anc.push(pg);
+                cur = graph.groups[pg].parent;
+            }
+            let mut cur_v = graph.leaves[e.to].parent;
+            while let Some(pg) = cur_v {
+                if u_anc.contains(&pg) {
+                    let gb = layout.group_boxes[pg];
+                    if gb.width() > 0.0 {
+                        return Some(gb);
+                    }
+                }
+                cur_v = graph.groups[pg].parent;
+            }
+            None
+        })
+        .collect();
+
+    // Detect repeated fan-in labels (>= 3 identical labels converging on the same target hub)
+    // so we bias them toward the uncongested source third (20..42%) of each wire!
+    let mut fan_in_counts: std::collections::HashMap<(usize, &str), usize> =
+        std::collections::HashMap::new();
+    for e in &graph.edges {
+        let lbl = e.label.trim();
+        if !lbl.is_empty() {
+            *fan_in_counts.entry((e.to, lbl)).or_insert(0) += 1;
+        }
+    }
+    let is_repeated_fan_in: Vec<bool> = graph
+        .edges
+        .iter()
+        .map(|e| {
+            let lbl = e.label.trim();
+            !lbl.is_empty() && fan_in_counts.get(&(e.to, lbl)).copied().unwrap_or(0) >= 3
+        })
         .collect();
 
     let mut hard_obs: Vec<Rect> = Vec::with_capacity(node_obs.len() + header_obs.len());
@@ -110,6 +159,9 @@ pub fn solve_labels(
     const T_CANDS: [f32; 13] = [
         0.50, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.25, 0.75, 0.19, 0.81, 0.14, 0.86,
     ];
+    const T_CANDS_FANIN: [f32; 13] = [
+        0.26, 0.32, 0.20, 0.38, 0.15, 0.44, 0.50, 0.56, 0.62, 0.68, 0.74, 0.80, 0.86,
+    ];
     const OFF_CANDS: [f32; 5] = [0.0, 15.0, -15.0, 28.0, -28.0];
 
     // Step 1: Multi-candidate arc-length + normal search with per-edge pre-culled obstacle lists
@@ -121,19 +173,28 @@ pub fn solve_labels(
             .unwrap_or_else(|| default_label_dims(&graph.edges[ei].label));
         let edge = &routed[ei];
         let prev_lp = prev_by_edge[ei];
+        let lca_box = edge_lca_box[ei];
+        let fan_in = prev_lp.is_none() && is_repeated_fan_in[ei];
+        let t_cands = if fan_in { &T_CANDS_FANIN } else { &T_CANDS };
+        let t_pref = if fan_in { 0.28f32 } else { 0.50f32 };
 
         let mut best_score = f32::INFINITY;
         let mut best_pos = (0.0f32, 0.0f32);
         let mut best_anchor = (0.0f32, 0.0f32);
 
         let area_w = if prev_lp.is_some() { 0.25 } else { 60.0 };
-        let border_pen = if prev_lp.is_some() { 18.0 } else { 105.0 };
-        let cross_pen = if prev_lp.is_some() { 16.0 } else { 95.0 };
+        let border_pen = if prev_lp.is_some() { 18.0 } else { 2200.0 };
+        let cross_pen = if prev_lp.is_some() { 16.0 } else { 1100.0 };
+        let pill_pad_x = if prev_lp.is_none() { 8.5 } else { 7.0 };
+        let pill_pad_y = if prev_lp.is_none() { 6.5 } else { 5.5 };
+        let sp_pt = edge.samples.first().copied().unwrap_or((0.0, 0.0));
+        let tp_pt = edge.samples.last().copied().unwrap_or((0.0, 0.0));
+        let avoid_hub_throat = prev_lp.is_none() && edge.total_len > 90.0;
 
         let mut culled_ready = false;
         let eval_candidate = |cx: f32, cy: f32, anchor: (f32, f32), base_cost: f32, cur_best: f32, nodes: &[Rect], headers: &[Rect], placed: &[Rect], groups: &[Rect], edges_sub: Option<&[usize]>| -> (f32, f32) {
             let rect = Rect::from_center(cx, cy, lw, lh);
-            let padded = rect.expand(7.0, 5.5);
+            let padded = rect.expand(pill_pad_x, pill_pad_y);
             let mut score = base_cost;
             if let Some(old) = prev_lp {
                 let d = ((cx - old.x) * (cx - old.x) + (cy - old.y) * (cy - old.y)).sqrt();
@@ -158,28 +219,46 @@ pub fn solve_labels(
                     penalty_sum += 14_000.0 + padded.overlap_area(&pr) * area_w;
                 }
             }
-            if prev_lp.is_none() && leader_hits_any_node(anchor.0, anchor.1, cx, cy, &raw_nodes) {
-                penalty_sum += 16_000.0;
+            if prev_lp.is_none() {
+                if leader_hits_any_node(anchor.0, anchor.1, cx, cy, &raw_nodes)
+                    || leader_hits_any_header(anchor.0, anchor.1, cx, cy, &raw_headers)
+                {
+                    penalty_sum += 28_000.0;
+                }
+                if let Some(lca) = lca_box {
+                    if !lca.contains_point(cx, cy) {
+                        penalty_sum += 14_000.0;
+                    }
+                }
             }
             // Skip soft crossing scans if hard overlaps already doom this candidate vs cur_best
             if penalty_sum >= 14_000.0 && cur_best < 13_000.0 {
                 return (score + penalty_sum, penalty_sum);
             }
+            if avoid_hub_throat {
+                let d_s = ((cx - sp_pt.0).powi(2) + (cy - sp_pt.1).powi(2)).sqrt();
+                let d_t = ((cx - tp_pt.0).powi(2) + (cy - tp_pt.1).powi(2)).sqrt();
+                if d_s < 34.0 || d_t < 34.0 {
+                    penalty_sum += 180.0;
+                }
+            }
+            let border_rect = if prev_lp.is_none() { rect.expand(6.0, 5.0) } else { rect };
             for &gb in groups {
-                if gb.width() > 0.0 && rect.intersects(&gb) && rect_crosses_border(rect, gb) {
+                if gb.width() > 0.0 && border_rect.intersects(&gb) && rect_crosses_border(border_rect, gb) {
                     penalty_sum += border_pen;
                 }
             }
+            let wire_rect = if prev_lp.is_none() { rect.expand(3.0, 2.5) } else { rect };
             if let Some(sub) = edges_sub {
                 for &oj in sub {
                     let other = &routed[oj];
-                    if other.bounds.intersects(&rect) && edge_crosses_rect(other, rect) {
+                    if other.bounds.intersects(&wire_rect) && edge_crosses_rect(other, wire_rect) {
                         penalty_sum += cross_pen;
                     }
                 }
             } else {
                 for (oj, other) in routed.iter().enumerate() {
-                    if oj != ei && other.bounds.intersects(&rect) && edge_crosses_rect(other, rect) {
+                    if oj != ei && other.bounds.intersects(&wire_rect) && edge_crosses_rect(other, wire_rect) {
                         penalty_sum += cross_pen;
                     }
                 }
@@ -187,7 +266,7 @@ pub fn solve_labels(
             (score + penalty_sum, penalty_sum)
         };
 
-        'outer: for (ti, &t) in T_CANDS.iter().enumerate() {
+        'outer: for (ti, &t) in t_cands.iter().enumerate() {
             let (pt, tan) = edge.sample_at(t);
             let nx = -tan.1;
             let ny = tan.0;
@@ -236,7 +315,7 @@ pub fn solve_labels(
 
                 let cx = pt.0 + nx * off;
                 let cy = pt.1 + ny * off;
-                let base_cost = (t - 0.5).abs() * 28.0 + off.abs() * 1.1 + corner_pen;
+                let base_cost = (t - t_pref).abs() * 28.0 + off.abs() * 1.1 + corner_pen;
                 let (score, penalty_sum) = if culled_ready {
                     eval_candidate(cx, cy, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
                 } else {
@@ -255,6 +334,54 @@ pub fn solve_labels(
                     });
                     if ti == 0 && oi == 0 && penalty_sum == 0.0 && corner_pen == 0.0 && near_prev {
                         break 'outer;
+                    }
+                }
+            }
+        }
+
+        // On cold orthogonal layouts, also sample candidates along the top-2 longest straight
+        // interior segments so labels naturally glide onto wide, clear corridors far from bends!
+        if prev_lp.is_none() && edge.is_ortho && edge.control_pts.len() >= 3 && best_score > 25.0 {
+            let mut segs: Vec<(f32, (f32, f32), (f32, f32))> = edge
+                .control_pts
+                .windows(2)
+                .map(|w| {
+                    let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+                    (len, w[0], w[1])
+                })
+                .filter(|&(len, _, _)| len >= 38.0)
+                .collect();
+            if fan_in {
+                // For repeated fan-in labels, prefer straight segments closer to source card!
+                segs.sort_by(|a, b| {
+                    let da = ((a.1.0 + a.2.0) * 0.5 - sp_pt.0).hypot((a.1.1 + a.2.1) * 0.5 - sp_pt.1);
+                    let db = ((b.1.0 + b.2.0) * 0.5 - sp_pt.0).hypot((b.1.1 + b.2.1) * 0.5 - sp_pt.1);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            } else {
+                segs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            for (len, a, b) in segs.into_iter().take(2) {
+                let tx = (b.0 - a.0) / len;
+                let ty = (b.1 - a.1) / len;
+                let nx = -ty;
+                let ny = tx;
+                for &frac in &[0.50f32, 0.35, 0.65] {
+                    let pt = (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac);
+                    for &off in &[0.0f32, 14.0, -14.0, 26.0, -26.0] {
+                        let cx = pt.0 + nx * off;
+                        let cy = pt.1 + ny * off;
+                        let base_cost = (frac - 0.5).abs() * 14.0 + off.abs() * 1.1;
+                        let (score, _) = if culled_ready {
+                            eval_candidate(cx, cy, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
+                        } else {
+                            eval_candidate(cx, cy, pt, base_cost, best_score, &node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
+                        };
+                        if score < best_score {
+                            best_score = score;
+                            best_pos = (cx, cy);
+                            best_anchor = pt;
+                        }
                     }
                 }
             }
@@ -304,15 +431,16 @@ pub fn solve_labels(
             anchor_x: best_anchor.0,
             anchor_y: best_anchor.1,
         };
-        placed_rects.push(lp.rect().expand(7.0, 5.5));
+        placed_rects.push(lp.rect().expand(pill_pad_x, pill_pad_y));
         placements[ei] = Some(lp);
     }
 
     let mut active: Vec<LabelPlacement> = placements.into_iter().flatten().collect();
 
     // Step 2: Iterative 2D label-label + multi-obstacle escape (eliminates sandwich ping-pong!)
-    let pad_ll_x = 12.0f32;
-    let pad_ll_y = 9.0f32;
+    let is_cold_solve = prev.is_empty();
+    let pad_ll_x = if is_cold_solve { 14.0f32 } else { 12.0f32 };
+    let pad_ll_y = if is_cold_solve { 11.0f32 } else { 9.0f32 };
     for iter in 0..24 {
         let mut any_overlap = false;
 
@@ -381,8 +509,15 @@ pub fn solve_labels(
                 }
                 if prev_lp.is_none() {
                     let near = edge.nearest_point(nx, ny);
-                    if leader_hits_any_node(near.0, near.1, nx, ny, &raw_nodes) {
-                        cost += 25_000.0;
+                    if leader_hits_any_node(near.0, near.1, nx, ny, &raw_nodes)
+                        || leader_hits_any_header(near.0, near.1, nx, ny, &raw_headers)
+                    {
+                        cost += 28_000.0;
+                    }
+                    if let Some(lca) = edge_lca_box[cur.edge_idx] {
+                        if !lca.contains_point(nx, ny) {
+                            cost += 14_000.0;
+                        }
                     }
                 }
                 if cost < best_cost {
@@ -391,11 +526,23 @@ pub fn solve_labels(
                 }
             }
 
-            // If every single-axis push is sandwiched inside another obstacle, cuts a node with its
+            // If every single-axis push is sandwiched inside another obstacle, cuts a node/header with its
             // leader, or jumps far across a wide box, search nearby free pockets instead!
             let jump_dist = (best_pos.0 - cur.x).abs() + (best_pos.1 - cur.y).abs();
             if best_cost >= 20_000.0 || jump_dist > 80.0 {
-                if let Some(free) = find_free_pocket(cur, idx, edge, &active, &hard_obs, &raw_nodes, prev_by_edge[cur.edge_idx]) {
+                if let Some(free) = find_free_pocket(
+                    cur,
+                    idx,
+                    edge,
+                    &active,
+                    &hard_obs,
+                    &raw_nodes,
+                    &raw_headers,
+                    &layout.group_boxes,
+                    edge_lca_box[cur.edge_idx],
+                    routed,
+                    prev_by_edge[cur.edge_idx],
+                ) {
                     let free_jump = (free.0 - cur.x).abs() + (free.1 - cur.y).abs();
                     if best_cost >= 20_000.0 || free_jump + 12.0 < jump_dist {
                         best_pos = free;
@@ -443,12 +590,28 @@ pub fn solve_labels(
         let prev_lp = prev_by_edge[active[idx].edge_idx];
         let bad_leader = if prev_lp.is_none() {
             let near = edge.nearest_point(active[idx].x, active[idx].y);
+            let escaped_lca = edge_lca_box[active[idx].edge_idx]
+                .is_some_and(|lca| !lca.contains_point(active[idx].x, active[idx].y));
             leader_hits_any_node(near.0, near.1, active[idx].x, active[idx].y, &raw_nodes)
+                || leader_hits_any_header(near.0, near.1, active[idx].x, active[idx].y, &raw_headers)
+                || escaped_lca
         } else {
             false
         };
         if bad_obs || bad_lbl || bad_leader {
-            if let Some((fx, fy)) = find_free_pocket(active[idx], idx, edge, &active, &hard_obs, &raw_nodes, prev_lp) {
+            if let Some((fx, fy)) = find_free_pocket(
+                active[idx],
+                idx,
+                edge,
+                &active,
+                &hard_obs,
+                &raw_nodes,
+                &raw_headers,
+                &layout.group_boxes,
+                edge_lca_box[active[idx].edge_idx],
+                routed,
+                prev_lp,
+            ) {
                 active[idx].x = fx;
                 active[idx].y = fy;
             }
@@ -514,8 +677,26 @@ fn leader_hits_any_node(ax: f32, ay: f32, lx: f32, ly: f32, raw_nodes: &[Rect]) 
     false
 }
 
+/// Returns true if a visible leader line (`dist > 22px`) from `(ax, ay)` to `(lx, ly)`
+/// slices across any group header rectangle.
+#[inline]
+fn leader_hits_any_header(ax: f32, ay: f32, lx: f32, ly: f32, raw_headers: &[Rect]) -> bool {
+    let dx = lx - ax;
+    let dy = ly - ay;
+    if dx * dx + dy * dy <= 22.0 * 22.0 {
+        return false;
+    }
+    for h in raw_headers {
+        if h.width() > 0.0 && segment_intersects_rect(ax, ay, lx, ly, *h) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Search expanding rings around a label's anchor for the nearest completely overlap-free and
 /// leader-clear pocket, preserving temporal continuity toward `prev_lp`.
+#[allow(clippy::too_many_arguments)]
 fn find_free_pocket(
     lp: LabelPlacement,
     self_idx: usize,
@@ -523,12 +704,16 @@ fn find_free_pocket(
     active: &[LabelPlacement],
     hard_obs: &[Rect],
     raw_nodes: &[Rect],
+    raw_headers: &[Rect],
+    group_boxes: &[Rect],
+    lca_box: Option<Rect>,
+    routed: &[RoutedEdge],
     prev_lp: Option<LabelPlacement>,
 ) -> Option<(f32, f32)> {
     let cold = prev_lp.is_none();
     let angles = if cold { 16usize } else { 12usize };
     let max_ring = if cold { 12usize } else { 10usize };
-    let step = if cold { 16.0f32 } else { 18.0f32 };
+    let step = if cold { 14.0f32 } else { 18.0f32 };
     let mut best: Option<(f32, (f32, f32))> = None;
     let mut first_clean_ring: Option<usize> = None;
 
@@ -544,7 +729,7 @@ fn find_free_pocket(
             let cx = lp.anchor_x + a.cos() * rad;
             let cy = lp.anchor_y + a.sin() * rad;
             let r = Rect::from_center(cx, cy, lp.w, lp.h);
-            let padded = r.expand(3.0, 2.0);
+            let padded = r.expand(if cold { 5.0 } else { 3.0 }, if cold { 4.0 } else { 2.0 });
             if hard_obs.iter().any(|ob| r.intersects(ob)) {
                 continue;
             }
@@ -558,11 +743,35 @@ fn find_free_pocket(
             let cost = if cold {
                 let near = edge.nearest_point(cx, cy);
                 let leader_dist = ((cx - near.0) * (cx - near.0) + (cy - near.1) * (cy - near.1)).sqrt();
-                let leader_hit = leader_hits_any_node(near.0, near.1, cx, cy, raw_nodes);
-                if !leader_hit && first_clean_ring.is_none() {
+                let leader_hit = leader_hits_any_node(near.0, near.1, cx, cy, raw_nodes)
+                    || leader_hits_any_header(near.0, near.1, cx, cy, raw_headers);
+                let lca_escape = lca_box.is_some_and(|lca| !lca.contains_point(cx, cy));
+                let border_r = r.expand(6.0, 5.0);
+                let border_hits = group_boxes
+                    .iter()
+                    .filter(|gb| gb.width() > 0.0 && border_r.intersects(gb) && rect_crosses_border(border_r, **gb))
+                    .count() as f32;
+                let wire_r = r.expand(2.5, 2.0);
+                let wire_hits = routed
+                    .iter()
+                    .enumerate()
+                    .filter(|&(oj, other)| oj != lp.edge_idx && other.bounds.intersects(&wire_r) && edge_crosses_rect(other, wire_r))
+                    .count() as f32;
+                if !leader_hit && !lca_escape && first_clean_ring.is_none() {
                     first_clean_ring = Some(ring);
                 }
-                leader_dist + rad * 0.35 + if leader_hit { 30_000.0 } else { 0.0 }
+                let long_leader = if leader_dist > 28.0 {
+                    (leader_dist - 28.0) * 18.0 + if leader_dist > 56.0 { 10_000.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                leader_dist
+                    + rad * 0.35
+                    + long_leader
+                    + border_hits * 750.0
+                    + wire_hits * 900.0
+                    + if lca_escape { 14_000.0 } else { 0.0 }
+                    + if leader_hit { 30_000.0 } else { 0.0 }
             } else {
                 if first_clean_ring.is_none() {
                     first_clean_ring = Some(ring);

@@ -1,0 +1,232 @@
+# @bebou theme: bento
+# @bebou card: stripe
+# @bebou preset: clustered
+# @bebou flow: free
+# @bebou routing: step
+# @bebou legend: on
+# @bebou labels: on
+# @bebou grid: on
+# @bebou repulsion: 800
+# @bebou edge-length: 85
+# @bebou group-tightness: 0.7
+# @bebou group-gap: 36
+# @bebou flow-gravity: 0
+# @bebou edge-clearance: 0
+
+# Synthetic anonymized 66-node / 14-group / 67-edge compound ecosystem stress fixture
+
+classes: {
+  core-pub: {
+    label: Core Module
+    style.stroke: "#2563EB"
+  }
+  priv-store: {
+    label: Private Store
+    style.stroke: "#64748B"
+  }
+  worker: {
+    label: Agent Worker
+    style.stroke: "#7C3AED"
+  }
+  bridge: {
+    label: Sync Bridge
+    style.stroke: "#0D9488"
+  }
+  call: {
+    label: Service Call
+    style.stroke: "#D97706"
+  }
+  handoff: {
+    label: Handoff
+    style.stroke: "#DB2777"
+  }
+  deploy: {
+    label: Deploy Pipeline
+    style.stroke: "#16A34A"
+  }
+}
+
+core_lib: Core Library {
+  core_index: Library Index { icon: agent/doc; class: anchor }
+
+  pack_a: Package Alpha {
+    m1: Module A1 { icon: uml/component; class: core-pub }
+    m2: Module A2 { icon: uml/component; class: core-pub }
+    m3: Module A3 { icon: uml/component; class: core-pub }
+    m4: Module A4 { icon: uml/component; class: core-pub }
+    m5: Module A5 { icon: uml/artifact; class: core-pub }
+    m6: Module A6 { icon: uml/artifact; class: core-pub }
+    m7: Module A7 { icon: uml/interface; class: core-pub }
+    m8: Module A8 { icon: uml/interface; class: core-pub }
+  }
+
+  pack_b: Package Beta {
+    p1: Module B1 { icon: uml/component; class: core-pub }
+    p2: Module B2 { icon: uml/component; class: core-pub }
+    p3: Module B3 { icon: uml/artifact; class: core-pub }
+    p4: Module B4 { icon: uml/artifact; class: core-pub }
+    p5: Module B5 { icon: agent/check; class: core-pub }
+    p6: Module B6 { icon: agent/git; class: core-pub }
+  }
+}
+
+apps_org: Application Suite {
+  app1: Service Alpha { icon: uml/component; class: anchor }
+  app2: Service Beta { icon: uml/component }
+  app3: Service Gamma { icon: uml/component }
+  app4: Service Delta { icon: uml/artifact }
+  app5: Service Epsilon { icon: uml/artifact }
+  app6: Service Zeta { icon: net/router }
+  app7: Service Eta { icon: uml/queue; shape: queue }
+  app8: Service Theta { icon: uml/cylinder; shape: cylinder }
+  app9: Service Iota { icon: agent/git }
+}
+
+private_hub: Private Workspace {
+  hub_cfg: Hub Config { icon: agent/doc; class: priv-store }
+  hub_sync: Hub Sync { icon: agent/loop; class: priv-store }
+  hub_idx: Hub Index { icon: uml/cylinder; shape: cylinder; class: priv-store }
+
+  linked_tools: Linked Tools {
+    lt1: Linked Tool 1 { icon: uml/component; class: priv-store }
+    lt2: Linked Tool 2 { icon: uml/component; class: priv-store }
+    lt3: Linked Tool 3 { icon: net/vpn; class: priv-store }
+    lt4: Linked Tool 4 { icon: agent/check; class: priv-store }
+  }
+
+  misc_tools: Misc Utilities {
+    mt1: Utility 1 { icon: uml/artifact; class: priv-store }
+    mt2: Utility 2 { icon: uml/artifact; class: priv-store }
+    mt3: Utility 3 { icon: uml/artifact; class: priv-store }
+    mt4: Utility 4 { icon: agent/doc; class: priv-store }
+    mt5: Utility 5 { icon: agent/doc; class: priv-store }
+    mt6: Utility 6 { icon: net/router; class: priv-store }
+    mt7: Utility 7 { icon: uml/queue; shape: queue; class: priv-store }
+  }
+}
+
+studio_ops: Operations Studio {
+  ops_dir: Studio Rules { icon: agent/doc }
+  ops_cfg: Studio Config { icon: agent/doc }
+  ops_log: Run Archive { icon: uml/cylinder; shape: cylinder }
+  ops_out: Output Bundle { icon: uml/artifact }
+
+  agents: Worker Agents {
+    ag1: Worker 1 { icon: agent/bot; class: worker }
+    ag2: Worker 2 { icon: agent/brain; class: worker }
+    ag3: Worker 3 { icon: agent/loop; class: worker }
+  }
+
+  formats: Format Specs {
+    fmt1: Format A { icon: agent/doc }
+    fmt2: Format B { icon: agent/doc }
+    fmt3: Format C { icon: agent/doc }
+  }
+
+  toolkits: Toolkits {
+    tk1: Toolkit 1 { icon: uml/component }
+    tk2: Toolkit 2 { icon: uml/component }
+    tk3: Toolkit 3 { icon: agent/check }
+    tk4: Toolkit 4 { icon: agent/git }
+  }
+
+  ops: Ops Modules {
+    op1: Ops Module 1 { icon: net/router }
+    op2: Ops Module 2 { icon: net/vpn }
+    op3: Ops Module 3 { icon: uml/queue; shape: queue }
+    op4: Ops Module 4 { icon: agent/check }
+  }
+}
+
+local_host: Local Host Runtime {
+  lh1: Host CLI { icon: uml/artifact; class: anchor }
+  lh2: Local Daemon { icon: net/router }
+  lh3: Build Cache { icon: uml/cylinder; shape: cylinder }
+  lh4: Task Runner { icon: agent/loop }
+  lh5: Watch Queue { icon: uml/queue; shape: queue }
+  lh6: Local Mirror { icon: agent/git }
+}
+
+external_cloud: External Cloud {
+  ec1: Cloud CI { icon: agent/check; class: deploy }
+  ec2: Edge Registry { icon: uml/cylinder; shape: cylinder; class: deploy }
+  ec3: Cloud Storage { icon: uml/cylinder; shape: cylinder; class: deploy }
+  ec4: Public Gateway { icon: net/router; class: deploy }
+}
+
+# Internal chains (10)
+core_lib.pack_a.m1 -> core_lib.pack_a.m2: chain 1 { class: core-pub }
+core_lib.pack_a.m2 -> core_lib.pack_a.m3: chain 2 { class: core-pub }
+core_lib.pack_a.m3 -> core_lib.pack_a.m4: chain 3 { class: core-pub }
+core_lib.pack_a.m5 -> core_lib.pack_a.m6: chain 4 { class: core-pub }
+core_lib.pack_b.p1 -> core_lib.pack_b.p2: chain 5 { class: core-pub }
+core_lib.pack_b.p3 -> core_lib.pack_b.p4: chain 6 { class: core-pub }
+apps_org.app1 -> apps_org.app2: chain 7 { class: call }
+apps_org.app2 -> apps_org.app3: chain 8 { class: call }
+apps_org.app4 -> apps_org.app5: chain 9 { class: call }
+private_hub.misc_tools.mt1 -> private_hub.misc_tools.mt2: chain 10 { class: priv-store }
+
+# Dashed bridge / link edges (12)
+core_lib.core_index -> private_hub.hub_sync: sync index { style.stroke-dash: 4; class: bridge }
+private_hub.hub_sync -> local_host.lh6: mirror { style.stroke-dash: 4; class: bridge }
+private_hub.hub_cfg -> studio_ops.ops_cfg: bind cfg { style.stroke-dash: 4; class: bridge }
+private_hub.hub_idx -> studio_ops.ops_log: archive ref { style.stroke-dash: 4; class: bridge }
+private_hub.linked_tools.lt1 -> local_host.lh1: link lt1 { style.stroke-dash: 4; class: bridge }
+private_hub.linked_tools.lt2 -> local_host.lh2: link lt2 { style.stroke-dash: 4; class: bridge }
+private_hub.linked_tools.lt3 -> local_host.lh4: link lt3 { style.stroke-dash: 4; class: bridge }
+private_hub.linked_tools.lt4 -> local_host.lh5: link lt4 { style.stroke-dash: 4; class: bridge }
+core_lib.pack_a.m7 -> apps_org.app6: shared spec { style.stroke-dash: 4; class: bridge }
+core_lib.pack_a.m8 -> apps_org.app7: event schema { style.stroke-dash: 4; class: bridge }
+core_lib.pack_b.p5 -> studio_ops.toolkits.tk3: lint rule { style.stroke-dash: 4; class: bridge }
+core_lib.pack_b.p6 -> studio_ops.toolkits.tk4: repo hook { style.stroke-dash: 4; class: bridge }
+
+# Hub fanout into studio_ops.agents (20)
+studio_ops.ops_dir -> studio_ops.agents.ag1: rules { class: call }
+studio_ops.ops_cfg -> studio_ops.agents.ag2: config { class: call }
+studio_ops.formats.fmt1 -> studio_ops.agents.ag1: spec A { class: call }
+studio_ops.formats.fmt2 -> studio_ops.agents.ag1: spec B { class: call }
+studio_ops.formats.fmt3 -> studio_ops.agents.ag2: spec C { class: call }
+studio_ops.toolkits.tk1 -> studio_ops.agents.ag1: tool 1 { class: call }
+studio_ops.toolkits.tk2 -> studio_ops.agents.ag2: tool 2 { class: call }
+studio_ops.toolkits.tk3 -> studio_ops.agents.ag3: verify { class: call }
+studio_ops.toolkits.tk4 -> studio_ops.agents.ag3: commit { class: call }
+studio_ops.ops.op1 -> studio_ops.agents.ag2: route { class: call }
+studio_ops.ops.op2 -> studio_ops.agents.ag2: tunnel { class: call }
+studio_ops.ops.op3 -> studio_ops.agents.ag3: queue { class: call }
+studio_ops.ops.op4 -> studio_ops.agents.ag3: audit { class: call }
+private_hub.misc_tools.mt3 -> studio_ops.agents.ag1: helper 3 { class: call }
+private_hub.misc_tools.mt4 -> studio_ops.agents.ag1: helper 4 { class: call }
+private_hub.misc_tools.mt5 -> studio_ops.agents.ag2: helper 5 { class: call }
+private_hub.misc_tools.mt6 -> studio_ops.agents.ag2: helper 6 { class: call }
+private_hub.misc_tools.mt7 -> studio_ops.agents.ag3: helper 7 { class: call }
+local_host.lh1 -> studio_ops.agents.ag1: invoke { class: call }
+local_host.lh4 -> studio_ops.agents.ag3: schedule { class: call }
+
+# Cross-agent handoffs & bidirectional sync (13)
+studio_ops.agents.ag1 <-> studio_ops.agents.ag2: plan sync { class: handoff }
+studio_ops.agents.ag1 -> studio_ops.agents.ag3: dispatch { class: handoff }
+studio_ops.agents.ag2 -> studio_ops.agents.ag3: critique { class: handoff }
+studio_ops.agents.ag3 -> studio_ops.ops_out: emit artifact { class: handoff }
+studio_ops.ops_out -> studio_ops.ops_log: record { class: handoff }
+apps_org.app3 -> apps_org.app8: persist { class: call }
+apps_org.app6 -> apps_org.app7: enqueue { class: call }
+apps_org.app7 -> apps_org.app9: publish { class: call }
+local_host.lh2 -> local_host.lh3: cache { class: call }
+local_host.lh3 -> local_host.lh4: reuse { class: call }
+local_host.lh5 -> local_host.lh6: trigger { class: call }
+core_lib.core_index -> core_lib.pack_a.m1: export A { class: core-pub }
+core_lib.core_index -> core_lib.pack_b.p1: export B { class: core-pub }
+
+# Repo / deploy fan-in to CI & Cloud (12)
+apps_org.app1 -> external_cloud.ec1: ci app1 { class: deploy }
+apps_org.app2 -> external_cloud.ec1: ci app2 { class: deploy }
+apps_org.app4 -> external_cloud.ec2: push app4 { class: deploy }
+apps_org.app5 -> external_cloud.ec2: push app5 { class: deploy }
+apps_org.app8 -> external_cloud.ec3: backup { class: deploy }
+apps_org.app9 -> external_cloud.ec1: ci app9 { class: deploy }
+core_lib.pack_a.m4 -> external_cloud.ec1: ci pkgA { class: deploy }
+core_lib.pack_b.p2 -> external_cloud.ec1: ci pkgB { class: deploy }
+studio_ops.ops_out -> external_cloud.ec3: upload { class: deploy }
+external_cloud.ec1 -> external_cloud.ec2: publish { class: deploy }
+external_cloud.ec2 -> external_cloud.ec4: rollout { class: deploy }
+external_cloud.ec3 -> external_cloud.ec4: serve { class: deploy }

@@ -4,6 +4,21 @@ All notable changes to Diagrams (`diagrams.bebou.app`) are documented in this fi
 
 ## [Unreleased]
 
+## [0.2.1]
+
+### Added
+- Added anonymized 66-node / 14-group / 67-edge compound-graph stress fixture `crates/topo-core/tests/fixtures/19_ecosystem_scale_stress.d2` to `pre_render_invariants` (`31` crossings, `0` collinear overlaps, `192` bends, `2321×1648` / `1.41:1`).
+
+### Changed
+- Hierarchical compound layout (`layout.rs`): added bottom-up compound packer with external-aware shelf re-orientation and hub-centric subgroup packing, plus whole-group H/V mirror and pairwise leaf-slot crossing minimization.
+- Orthogonal routing (`router.rs`): enforced universal group header exclusion, foreign-group corridor routing, turn-direction-sorted `11 px` parallel bus lanes, cold rip-up-and-reroute, and orthogonal dogleg collapse.
+- Label placement & scene typography (`labels.rs`, `scene.rs`): added LCA-contained internal labels, header-crossing leader guard, source-third fan-in label bias, stricter border/pill halos, scale-aware root header typography, and centered overview legend.
+
+### Benchmarks
+- Large compound-graph readability (`66` nodes, `14` nested groups, `67` edges): crossings **`145 → 71`** (`-51%`), bends **`255 → 250`**, bounds **`4022×1829` (`2.20:1`) → `3467×1960` (`1.77:1`)**, `0` pierced group headers, `0` overlapping label pills, `0` collinear tracks, independent visual QA **`3.20 → 8.84 / 10`**.
+
+## [0.2.0]
+
 ### Changed
 - Rewrote the entire rendering, theming, typography, icon, sketch, `@bebou` tag-sync, and export pipeline into a unified Rust workspace (`crates/topo-core`, `crates/topo-cli` / `bebou-diagrams`, `crates/topo-wasm`) with zero TypeScript duplication.
 - Introduced a deterministic, inspectable pre-render `Scene` display list IR consumed identically by `svg.rs`, `pdf.rs`, and the `tiny-skia` + `cosmic-text` + `resvg` rasterizer (`render.rs`) with split underlay/overlay static-layer caching and an opaque `alpha == 255` framebuffer invariant.

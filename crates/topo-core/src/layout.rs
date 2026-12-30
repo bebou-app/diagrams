@@ -34,7 +34,11 @@ pub struct LayoutState {
     pub read_rank: Vec<f32>,
     max_rank: f32,
     compact_2d: bool,
+    nested_compound: bool,
     compact_anchors: Vec<(f32, f32)>,
+    node_degree: Vec<u16>,
+    group_inner_gaps: Vec<f32>,
+    root_corridor_gap: f32,
     pub group_boxes: Vec<Rect>,
     pub group_headers: Vec<Rect>,
     /// True geometric mean (cx, cy) of each group's leaves (without asymmetric title padding)
@@ -67,7 +71,11 @@ impl LayoutState {
             read_rank: Vec::new(),
             max_rank: 1.0,
             compact_2d: false,
+            nested_compound: false,
             compact_anchors: Vec::new(),
+            node_degree: Vec::new(),
+            group_inner_gaps: Vec::new(),
+            root_corridor_gap: 64.0,
             group_boxes: Vec::new(),
             group_headers: Vec::new(),
             group_means: Vec::new(),
@@ -95,12 +103,17 @@ impl LayoutState {
         let (is_entry, read_rank, max_rank) = compute_entry_and_ranks(graph, &flow_depth);
         let (cluster_idx_for_leaf, cluster_rank_for_leaf, num_clusters) =
             ordered_cluster_indices(graph, &read_rank, &is_entry);
-        let compact_2d = n > 28 || max_rank > 16.0;
-        let compact_seeds = if compact_2d {
-            compute_compact_2d_seeds(graph, &read_rank, &cluster_idx_for_leaf, num_clusters, cfg.zone_gap)
-        } else {
-            Vec::new()
-        };
+        let has_nested = graph.groups.iter().any(|grp| !grp.child_groups.is_empty());
+        let nested_compound = n > 24 && has_nested && graph.groups.len() >= 4;
+        let compact_2d = nested_compound || n > 28 || max_rank > 16.0;
+
+        let mut node_degree = vec![0u16; n];
+        for e in &graph.edges {
+            if e.from != e.to {
+                node_degree[e.from] = node_degree[e.from].saturating_add(1);
+                node_degree[e.to] = node_degree[e.to].saturating_add(1);
+            }
+        }
 
         let mut x = vec![0.0f32; n];
         let mut y = vec![0.0f32; n];
@@ -120,7 +133,22 @@ impl LayoutState {
                     h[i] = ph;
                 }
             }
+        }
 
+        let (compact_seeds, group_inner_gaps, root_corridor_gap) = if nested_compound {
+            compute_hierarchical_compound_seeds(graph, &w, &h, &node_degree, &read_rank, cfg.zone_gap)
+        } else if compact_2d {
+            (
+                compute_compact_2d_seeds(graph, &read_rank, &cluster_idx_for_leaf, num_clusters, cfg.zone_gap),
+                vec![(cfg.zone_gap * 0.68).max(30.0); g],
+                cfg.zone_gap,
+            )
+        } else {
+            (Vec::new(), vec![(cfg.zone_gap * 0.68).max(30.0); g], cfg.zone_gap)
+        };
+
+        for (i, leaf) in graph.leaves.iter().enumerate() {
+            let prev = prev_positions.and_then(|m| m.get(&leaf.id));
             if let Some((px, py)) = leaf.pinned_pos {
                 x[i] = px;
                 y[i] = py;
@@ -172,7 +200,11 @@ impl LayoutState {
             read_rank,
             max_rank,
             compact_2d,
+            nested_compound,
             compact_anchors,
+            node_degree,
+            group_inner_gaps,
+            root_corridor_gap,
             group_boxes: vec![Rect::new(0.0, 0.0, 0.0, 0.0); g],
             group_headers: vec![Rect::new(0.0, 0.0, 0.0, 0.0); g],
             group_means: vec![(0.0, 0.0); g],
@@ -199,7 +231,19 @@ impl LayoutState {
         }
         let (cluster_idx_for_leaf, cluster_rank_for_leaf, num_clusters) =
             ordered_cluster_indices(graph, &self.read_rank, &self.is_entry);
-        let compact_seeds = if self.compact_2d {
+        let compact_seeds = if self.nested_compound {
+            let (seeds, inner_gaps, root_gap) = compute_hierarchical_compound_seeds(
+                graph,
+                &self.w,
+                &self.h,
+                &self.node_degree,
+                &self.read_rank,
+                cfg.zone_gap,
+            );
+            self.group_inner_gaps = inner_gaps;
+            self.root_corridor_gap = root_gap;
+            seeds
+        } else if self.compact_2d {
             compute_compact_2d_seeds(graph, &self.read_rank, &cluster_idx_for_leaf, num_clusters, cfg.zone_gap)
         } else {
             Vec::new()
@@ -252,6 +296,26 @@ impl LayoutState {
                 self.h[i] = heights[i];
             }
         }
+        // Re-pack nested compound layouts with exact measured card dimensions before physics starts
+        if self.nested_compound && self.alpha > 0.99 {
+            let (seeds, inner_gaps, root_gap) = compute_hierarchical_compound_seeds(
+                graph,
+                &self.w,
+                &self.h,
+                &self.node_degree,
+                &self.read_rank,
+                self.root_corridor_gap,
+            );
+            self.group_inner_gaps = inner_gaps;
+            self.root_corridor_gap = root_gap;
+            self.compact_anchors = seeds.iter().map(|&(_, anchor)| anchor).collect();
+            for i in 0..n {
+                if !self.pinned[i] {
+                    self.x[i] = seeds[i].0.0;
+                    self.y[i] = seeds[i].0.1;
+                }
+            }
+        }
         self.recompute_group_boxes(graph);
     }
 
@@ -270,13 +334,27 @@ impl LayoutState {
         let (cluster_idx_for_leaf, cluster_rank_for_leaf, num_clusters) =
             ordered_cluster_indices(graph, &self.read_rank, &self.is_entry);
         if self.compact_2d {
-            let compact_seeds = compute_compact_2d_seeds(
-                graph,
-                &self.read_rank,
-                &cluster_idx_for_leaf,
-                num_clusters,
-                cfg.zone_gap,
-            );
+            let compact_seeds = if self.nested_compound {
+                let (seeds, inner_gaps, root_gap) = compute_hierarchical_compound_seeds(
+                    graph,
+                    &self.w,
+                    &self.h,
+                    &self.node_degree,
+                    &self.read_rank,
+                    cfg.zone_gap,
+                );
+                self.group_inner_gaps = inner_gaps;
+                self.root_corridor_gap = root_gap;
+                seeds
+            } else {
+                compute_compact_2d_seeds(
+                    graph,
+                    &self.read_rank,
+                    &cluster_idx_for_leaf,
+                    num_clusters,
+                    cfg.zone_gap,
+                )
+            };
             self.compact_anchors = compact_seeds.iter().map(|&(_, anchor)| anchor).collect();
             for i in 0..self.x.len() {
                 if !self.pinned[i] {
@@ -343,9 +421,15 @@ impl LayoutState {
 
     fn recompute_single_group(&mut self, graph: &GraphIR, gi: usize) {
         let grp = &graph.groups[gi];
-        let pad_x = 28.0f32;
-        let pad_top = 44.0f32;
-        let pad_bottom = 26.0f32;
+        let (pad_x, pad_top, pad_bottom) = if self.nested_compound {
+            if grp.depth == 0 {
+                (34.0f32, 60.0f32, 32.0f32)
+            } else {
+                (26.0f32, 48.0f32, 26.0f32)
+            }
+        } else {
+            (28.0f32, 44.0f32, 26.0f32)
+        };
 
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -392,10 +476,18 @@ impl LayoutState {
         max_y += pad_bottom;
 
         // Size group width & header hit-box against the FULL rendered uppercase title
-        // (including `«STEREOTYPE» ` prefix) so UML headers never truncate or get crossed by edges!
-        let title_w = if !grp.stereotype.is_empty() {
-            let title_chars = grp.stereotype.chars().count() + 3 + grp.label.chars().count();
+        // (including `«STEREOTYPE» ` prefix) so UML & large macro headers never truncate or get crossed!
+        let title_chars = if !grp.stereotype.is_empty() {
+            grp.stereotype.chars().count() + 3 + grp.label.chars().count()
+        } else {
+            grp.label.chars().count()
+        };
+        let title_w = if self.nested_compound && grp.depth == 0 {
+            (title_chars as f32) * 10.6 + 52.0
+        } else if !grp.stereotype.is_empty() {
             (title_chars as f32) * 8.1 + 42.0
+        } else if self.nested_compound {
+            (title_chars as f32) * 8.6 + 44.0
         } else {
             (grp.label.chars().count() as f32) * 7.6 + 38.0
         };
@@ -413,6 +505,22 @@ impl LayoutState {
                 min_y + 6.0,
                 (min_x + 12.0 + title_w).min(max_x - 4.0),
                 min_y + 30.0,
+            )
+        } else if self.nested_compound && grp.depth == 0 {
+            // Depth-0 macro domain headers scale up to ~16px bold on large compound canvases
+            Rect::new(
+                min_x + 8.0,
+                min_y - 12.0,
+                (min_x + 16.0 + title_w).min(max_x - 4.0),
+                min_y + 30.0,
+            )
+        } else if self.nested_compound {
+            // Depth-1+ subgroup header leaves a generous clear routing lane above child cards
+            Rect::new(
+                min_x + 4.0,
+                min_y - 10.0,
+                (min_x + 12.0 + title_w).min(max_x - 4.0),
+                min_y + 25.0,
             )
         } else {
             Rect::new(
@@ -453,7 +561,7 @@ impl LayoutState {
 
         // 1. Unified softened electrical repulsion (`dx * rep / (r^2 + SOFT)^1.5`)
         //    Exact physical calibration matching pairwise (N <= 48) and Barnes-Hut (N > 48).
-        let rep = cfg.repulsion * 38.0;
+        let rep = cfg.repulsion * 38.0 * if self.nested_compound { 0.35 } else { 1.0 };
         if n <= 48 {
             for i in 0..n {
                 let pi = graph.leaves[i].parent;
@@ -520,7 +628,7 @@ impl LayoutState {
                 0.165
             } else {
                 0.092
-            };
+            } * if self.nested_compound { 0.32 } else { 1.0 };
             let force = (dist - ideal) * stiffness;
             let ux = dx / dist;
             let uy = dy / dist;
@@ -676,6 +784,14 @@ impl LayoutState {
                     self.fy[i] += (gy - self.y[i]) * cfg.group_cohesion * 0.14;
                 }
             }
+            if self.nested_compound {
+                // Keep hierarchically packed compound ecosystems crisp and balanced with wide
+                // traffic-proportional corridors while letting local springs & dragging breathe.
+                let (ax, ay) = self.compact_anchors[i];
+                self.fx[i] += (ax - self.x[i]) * 0.16;
+                self.fy[i] += (ay - self.y[i]) * 0.16;
+                continue;
+            }
             if self.compact_2d {
                 // Keep large/deep clustered graphs in a balanced 2D aspect ratio via gentle
                 // cluster-grid anchoring + isotropic centering (never pancakes into 1 row!)
@@ -736,10 +852,23 @@ impl LayoutState {
 
         // 7. Strictly BOTTOM-UP recursive sibling group separation (inner groups first, then root!)
         //    Translates group boxes live during shifts so subsequent pairs never read stale bounds.
+        let root_gap = if self.nested_compound {
+            self.root_corridor_gap.max(cfg.zone_gap)
+        } else {
+            cfg.zone_gap
+        };
         for _ in 0..2 {
             for gi in 0..graph.groups.len() {
                 if !graph.groups[gi].child_groups.is_empty() {
-                    let inner_gap = (cfg.zone_gap * 0.68).max(30.0);
+                    let inner_gap = if self.nested_compound {
+                        self.group_inner_gaps
+                            .get(gi)
+                            .copied()
+                            .unwrap_or(cfg.zone_gap)
+                            .max(cfg.zone_gap)
+                    } else {
+                        (cfg.zone_gap * 0.68).max(30.0)
+                    };
                     self.resolve_sibling_groups(
                         graph,
                         &graph.groups[gi].child_leaves,
@@ -749,13 +878,13 @@ impl LayoutState {
                 }
                 self.recompute_single_group(graph, gi);
             }
-            self.resolve_sibling_groups(graph, &graph.root_leaves, &graph.root_groups, cfg.zone_gap);
+            self.resolve_sibling_groups(graph, &graph.root_leaves, &graph.root_groups, root_gap);
         }
 
         // Final leaf overlap guard + clean root-group breathing room so root leaves never kiss group borders
         self.resolve_leaf_overlaps(2);
         self.recompute_group_boxes(graph);
-        self.resolve_sibling_groups(graph, &graph.root_leaves, &graph.root_groups, cfg.zone_gap * 0.65);
+        self.resolve_sibling_groups(graph, &graph.root_leaves, &graph.root_groups, root_gap * 0.72);
         self.resolve_leaf_overlaps(1);
         self.recompute_group_boxes(graph);
 
@@ -800,7 +929,9 @@ impl LayoutState {
         }
         let pad_x = 42.0f32;
         let pad_y = 34.0f32;
-        let max_half_w = self.w.iter().copied().fold(0.0f32, f32::max) * 0.5;
+        let hub_bonus_x: f32 = if self.nested_compound { 16.0 } else { 0.0 };
+        let hub_bonus_y: f32 = if self.nested_compound { 14.0 } else { 0.0 };
+        let max_half_w = self.w.iter().copied().fold(0.0f32, f32::max) * 0.5 + hub_bonus_x;
 
         for _ in 0..passes {
             self.sweep_order.sort_by(|&a, &b| {
@@ -808,15 +939,19 @@ impl LayoutState {
             });
             for a_pos in 0..n {
                 let i = self.sweep_order[a_pos];
-                let reach = self.w[i] * 0.5 + max_half_w + pad_x;
+                let hi_x = if self.node_degree.get(i).copied().unwrap_or(0) >= 5 { hub_bonus_x } else { 0.0 };
+                let hi_y = if self.node_degree.get(i).copied().unwrap_or(0) >= 5 { hub_bonus_y } else { 0.0 };
+                let reach = self.w[i] * 0.5 + max_half_w + pad_x + hi_x;
                 for b_pos in (a_pos + 1)..n {
                     let j = self.sweep_order[b_pos];
                     let dx = self.x[j] - self.x[i];
                     if dx > reach {
                         break;
                     }
-                    let min_x = (self.w[i] + self.w[j]) * 0.5 + pad_x;
-                    let min_y = (self.h[i] + self.h[j]) * 0.5 + pad_y;
+                    let hj_x = if self.node_degree.get(j).copied().unwrap_or(0) >= 5 { hub_bonus_x } else { 0.0 };
+                    let hj_y = if self.node_degree.get(j).copied().unwrap_or(0) >= 5 { hub_bonus_y } else { 0.0 };
+                    let min_x = (self.w[i] + self.w[j]) * 0.5 + pad_x + hi_x.max(hj_x);
+                    let min_y = (self.h[i] + self.h[j]) * 0.5 + pad_y + hi_y.max(hj_y);
                     let dy = self.y[j] - self.y[i];
                     let ox = min_x - dx.abs();
                     let oy = min_y - dy.abs();
@@ -961,13 +1096,16 @@ impl LayoutState {
     /// of comparable flow rank, breaking ties by total weighted wire length.
     pub fn untangle_crossings(&mut self, graph: &GraphIR, cfg: &LayoutConfig) {
         let n = self.x.len();
-        if n < 2 || graph.edges.len() > 100 {
+        if n < 2 || graph.edges.len() > 160 {
             return;
         }
         let active: Vec<(usize, usize)> = graph
             .edges
             .iter()
-            .filter(|e| e.from != e.to && !e.is_residual && !e.is_back_edge)
+            .filter(|e| {
+                e.from != e.to
+                    && (self.nested_compound || (!e.is_residual && !e.is_back_edge))
+            })
             .map(|e| (e.from, e.to))
             .collect();
         if active.len() < 2 {
@@ -986,18 +1124,21 @@ impl LayoutState {
         }
 
         let mut any_swapped = false;
-        for _ in 0..4 {
+        let max_passes = if self.nested_compound { 6 } else { 4 };
+        for _ in 0..max_passes {
             let mut improved = false;
 
-            // 1. Sibling leaf swaps (same parent & similar reading rank)
+            // 1. Sibling leaf swaps (same parent & similar reading rank; unrestricted rank in nested_compound free flow)
             for i in 0..n {
                 if self.pinned[i] {
                     continue;
                 }
                 for j in (i + 1)..n {
+                    let rank_ok = self.nested_compound
+                        || (self.read_rank[i] - self.read_rank[j]).abs() <= 1.8;
                     if self.pinned[j]
                         || graph.leaves[i].parent != graph.leaves[j].parent
-                        || (self.read_rank[i] - self.read_rank[j]).abs() > 1.8
+                        || !rank_ok
                     {
                         continue;
                     }
@@ -1007,6 +1148,9 @@ impl LayoutState {
                     if nc < cur_c || (nc == cur_c && nw < cur_w - 8.0) {
                         cur_c = nc;
                         cur_w = nw;
+                        if self.compact_2d && i < self.compact_anchors.len() && j < self.compact_anchors.len() {
+                            self.compact_anchors.swap(i, j);
+                        }
                         self.vx[i] = 0.0;
                         self.vy[i] = 0.0;
                         self.vx[j] = 0.0;
@@ -1076,12 +1220,13 @@ impl LayoutState {
                         }
                         let mean_rb: f32 =
                             lb.iter().map(|&l| self.read_rank[l]).sum::<f32>() / lb.len() as f32;
-                        let max_group_rank_diff =
-                            if cfg.flow_axis != FlowAxis::None && cfg.flow_bias > 0.0 {
-                                1.2
-                            } else {
-                                2.4
-                            };
+                        let max_group_rank_diff = if self.nested_compound {
+                            999.0
+                        } else if cfg.flow_axis != FlowAxis::None && cfg.flow_bias > 0.0 {
+                            1.2
+                        } else {
+                            2.4
+                        };
                         if (mean_ra - mean_rb).abs() > max_group_rank_diff {
                             continue;
                         }
@@ -1089,6 +1234,36 @@ impl LayoutState {
                         let cya = la.iter().map(|&l| self.y[l]).sum::<f32>() / la.len() as f32;
                         let cxb = lb.iter().map(|&l| self.x[l]).sum::<f32>() / lb.len() as f32;
                         let cyb = lb.iter().map(|&l| self.y[l]).sum::<f32>() / lb.len() as f32;
+                        if self.nested_compound {
+                            // Never center-swap wildly unequal-sized compound groups (causes bounding-box collisions & void explosion)
+                            let mut ax0 = f32::INFINITY;
+                            let mut ax1 = f32::NEG_INFINITY;
+                            let mut ay0 = f32::INFINITY;
+                            let mut ay1 = f32::NEG_INFINITY;
+                            for &l in la {
+                                ax0 = ax0.min(self.x[l] - self.w[l] * 0.5);
+                                ax1 = ax1.max(self.x[l] + self.w[l] * 0.5);
+                                ay0 = ay0.min(self.y[l] - self.h[l] * 0.5);
+                                ay1 = ay1.max(self.y[l] + self.h[l] * 0.5);
+                            }
+                            let mut bx0 = f32::INFINITY;
+                            let mut bx1 = f32::NEG_INFINITY;
+                            let mut by0 = f32::INFINITY;
+                            let mut by1 = f32::NEG_INFINITY;
+                            for &l in lb {
+                                bx0 = bx0.min(self.x[l] - self.w[l] * 0.5);
+                                bx1 = bx1.max(self.x[l] + self.w[l] * 0.5);
+                                by0 = by0.min(self.y[l] - self.h[l] * 0.5);
+                                by1 = by1.max(self.y[l] + self.h[l] * 0.5);
+                            }
+                            let wa = (ax1 - ax0).max(1.0);
+                            let ha = (ay1 - ay0).max(1.0);
+                            let wb = (bx1 - bx0).max(1.0);
+                            let hb = (by1 - by0).max(1.0);
+                            if (wa / wb).max(wb / wa) > 1.35 || (ha / hb).max(hb / ha) > 1.35 {
+                                continue;
+                            }
+                        }
                         let dx = cxb - cxa;
                         let dy = cyb - cya;
                         for &l in la {
@@ -1103,6 +1278,16 @@ impl LayoutState {
                         if nc < cur_c || (nc == cur_c && nw < cur_w * 0.94) {
                             cur_c = nc;
                             cur_w = nw;
+                            if self.compact_2d && !self.compact_anchors.is_empty() {
+                                for &l in la {
+                                    self.compact_anchors[l].0 += dx;
+                                    self.compact_anchors[l].1 += dy;
+                                }
+                                for &l in lb {
+                                    self.compact_anchors[l].0 -= dx;
+                                    self.compact_anchors[l].1 -= dy;
+                                }
+                            }
                             for &l in la.iter().chain(lb.iter()) {
                                 self.vx[l] = 0.0;
                                 self.vy[l] = 0.0;
@@ -1239,6 +1424,848 @@ fn eval_crossing_cost(graph: &GraphIR, x: &[f32], y: &[f32], active: &[(usize, u
         }
     }
     (crossings, wire)
+}
+
+/// Bottom-up hierarchical compound packer for large nested graphs (`n > 24`, nested subgroups).
+/// Packs every leaf-only subgroup into a crisp card grid with hub breathing, packs nested compound
+/// groups with traffic-proportional inner corridors and affinity ordering, then solves an optimal
+/// 2D macro layout for root domains targeting balanced `~1.55:1` executive aspect ratio and wide
+/// inter-group routing highways. Returns `(seeds_and_anchors, group_inner_gaps, root_corridor_gap)`.
+fn compute_hierarchical_compound_seeds(
+    graph: &GraphIR,
+    w: &[f32],
+    h: &[f32],
+    node_degree: &[u16],
+    read_rank: &[f32],
+    zone_gap: f32,
+) -> (Vec<((f32, f32), (f32, f32))>, Vec<f32>, f32) {
+    let n = graph.leaves.len();
+    let g = graph.groups.len();
+
+    // Helper: map each leaf to its ancestor group chain (root-first)
+    let mut leaf_ancestors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let mut chain = Vec::new();
+        let mut cur = graph.leaves[i].parent;
+        while let Some(pg) = cur {
+            chain.push(pg);
+            cur = graph.groups[pg].parent;
+        }
+        chain.reverse();
+        leaf_ancestors[i] = chain;
+    }
+
+    // Count cross-sibling traffic inside each group `gi` and between root groups
+    let mut group_internal_cross = vec![0usize; g];
+    let mut root_traffic: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut child_pair_traffic: HashMap<(Option<usize>, usize, usize), usize> = HashMap::new();
+
+    for e in &graph.edges {
+        if e.from == e.to {
+            continue;
+        }
+        let au = &leaf_ancestors[e.from];
+        let av = &leaf_ancestors[e.to];
+        let mut lca_depth = 0usize;
+        while lca_depth < au.len() && lca_depth < av.len() && au[lca_depth] == av[lca_depth] {
+            lca_depth += 1;
+        }
+        if lca_depth == 0 {
+            if let (Some(&ru), Some(&rv)) = (au.first(), av.first()) {
+                if ru != rv {
+                    let key = (ru.min(rv), ru.max(rv));
+                    *root_traffic.entry(key).or_insert(0) += 1;
+                }
+            }
+        } else {
+            let lca_g = au[lca_depth - 1];
+            let cu = au.get(lca_depth).copied();
+            let cv = av.get(lca_depth).copied();
+            if cu != cv {
+                group_internal_cross[lca_g] += 1;
+                if let (Some(a), Some(b)) = (cu, cv) {
+                    let key = (Some(lca_g), a.min(b), a.max(b));
+                    *child_pair_traffic.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let mut group_inner_gaps = vec![(zone_gap * 0.85).max(46.0); g];
+    for gi in 0..g {
+        let t = group_internal_cross[gi] as f32;
+        group_inner_gaps[gi] = zone_gap.max(50.0 + (t * 4.2).min(64.0));
+    }
+
+    // Per-group local leaf positions relative to group center (0, 0), and packed (width, height)
+    let mut grp_leaf_offsets: Vec<Vec<(usize, f32, f32)>> = vec![Vec::new(); g];
+    let mut grp_dims: Vec<(f32, f32)> = vec![(0.0, 0.0); g];
+    struct CompoundMeta {
+        dims: Vec<(f32, f32)>,
+        aff: Vec<Vec<usize>>,
+        block_offs: Vec<Vec<(usize, f32, f32)>>,
+        target_rows: usize,
+        gap: f32,
+        inner_w: f32,
+        inner_h: f32,
+        y_shift: f32,
+    }
+    let mut compound_meta: Vec<Option<CompoundMeta>> = (0..g).map(|_| None).collect();
+
+    // Helper: pack a slice of leaves into a balanced card grid -> (w, h, [(leaf_idx, lx, ly)])
+    let pack_leaf_block = |leaves: &[usize], max_cols: usize| -> (f32, f32, Vec<(usize, f32, f32)>) {
+        let k = leaves.len();
+        if k == 0 {
+            return (0.0, 0.0, Vec::new());
+        }
+        // Order connected internal chain neighbors adjacently, breaking ties by rank & degree
+        let mut ordered = Vec::with_capacity(k);
+        let mut used = vec![false; k];
+        let mut order_seed: Vec<usize> = (0..k).collect();
+        order_seed.sort_by(|&a, &b| {
+            read_rank[leaves[a]]
+                .partial_cmp(&read_rank[leaves[b]])
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| node_degree[leaves[b]].cmp(&node_degree[leaves[a]]))
+                .then_with(|| graph.leaves[leaves[a]].id.cmp(&graph.leaves[leaves[b]].id))
+        });
+        for start in order_seed {
+            if used[start] {
+                continue;
+            }
+            let mut cur = start;
+            loop {
+                used[cur] = true;
+                ordered.push(leaves[cur]);
+                let u = leaves[cur];
+                let next = graph
+                    .edges
+                    .iter()
+                    .find_map(|e| {
+                        let cand = if e.from == u {
+                            Some(e.to)
+                        } else if e.to == u {
+                            Some(e.from)
+                        } else {
+                            None
+                        }?;
+                        leaves.iter().position(|&x| x == cand).filter(|&pos| !used[pos])
+                    });
+                match next {
+                    Some(np) => cur = np,
+                    None => break,
+                }
+            }
+        }
+
+        let avg_deg: f32 = ordered.iter().map(|&li| node_degree[li] as f32).sum::<f32>() / k as f32;
+        let has_labeled_internal = graph.edges.iter().any(|e| {
+            !e.label.is_empty()
+                && e.from != e.to
+                && leaves.contains(&e.from)
+                && leaves.contains(&e.to)
+        });
+        let cols = if k <= 2 {
+            k
+        } else if k == 3 && avg_deg >= 4.0 {
+            // High-degree 3-hub clusters fan out cleanly in a single wide row
+            3
+        } else {
+            ((k as f32) * 0.92).sqrt().round().clamp(1.0, max_cols as f32) as usize
+        };
+        let rows = k.div_ceil(cols);
+
+        // Give labeled internal edges enough inline corridor width so pills sit on wires with zero leader!
+        let base_gx = if has_labeled_internal { 60.0f32 } else { 44.0f32 };
+        let base_gy = if has_labeled_internal { 46.0f32 } else { 38.0f32 };
+        let gx = if avg_deg >= 4.5 { base_gx.max(66.0) } else { base_gx };
+        let gy = if avg_deg >= 4.5 { base_gy.max(52.0) } else { base_gy };
+
+        let mut col_w = vec![0.0f32; cols];
+        let mut row_h = vec![0.0f32; rows];
+        for (idx, &li) in ordered.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            let hb_x = if node_degree[li] >= 5 { 14.0 } else { 0.0 };
+            let hb_y = if node_degree[li] >= 5 { 12.0 } else { 0.0 };
+            col_w[c] = col_w[c].max(w[li] + hb_x);
+            row_h[r] = row_h[r].max(h[li] + hb_y);
+        }
+
+        let total_w: f32 = col_w.iter().sum::<f32>() + gx * (cols.saturating_sub(1) as f32);
+        let total_h: f32 = row_h.iter().sum::<f32>() + gy * (rows.saturating_sub(1) as f32);
+
+        let mut col_cx = vec![0.0f32; cols];
+        let mut acc_x = -total_w * 0.5;
+        for c in 0..cols {
+            col_cx[c] = acc_x + col_w[c] * 0.5;
+            acc_x += col_w[c] + gx;
+        }
+        let mut row_cy = vec![0.0f32; rows];
+        let mut acc_y = -total_h * 0.5;
+        for r in 0..rows {
+            row_cy[r] = acc_y + row_h[r] * 0.5;
+            acc_y += row_h[r] + gy;
+        }
+
+        let mut offs = Vec::with_capacity(k);
+        for (idx, &li) in ordered.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            offs.push((li, col_cx[c], row_cy[r]));
+        }
+        (total_w, total_h, offs)
+    };
+
+    // Pack every group bottom-up (groups are ordered deepest-first in GraphIR)
+    for gi in 0..g {
+        let grp = &graph.groups[gi];
+        let (pad_x, pad_top, pad_bottom) = if grp.depth == 0 {
+            (34.0f32, 60.0f32, 32.0f32)
+        } else {
+            (26.0f32, 48.0f32, 26.0f32)
+        };
+
+        let (inner_w, inner_h, mut offs) = if grp.child_groups.is_empty() {
+            pack_leaf_block(&grp.child_leaves, 3)
+        } else {
+            // Compound group: pack each child_group + direct child_leaves block into balanced 2D shelves
+            struct ChildBlock {
+                tag: Option<usize>, // Some(cg) for child group, None for direct leaves
+                w: f32,
+                h: f32,
+                deg: usize,
+                offs: Vec<(usize, f32, f32)>,
+            }
+            let mut blocks: Vec<ChildBlock> = Vec::new();
+            for &cg in &grp.child_groups {
+                let (bw, bh) = grp_dims[cg];
+                if bw <= 0.0 {
+                    continue;
+                }
+                let deg: usize = graph.groups[cg]
+                    .all_leaves
+                    .iter()
+                    .map(|&l| node_degree[l] as usize)
+                    .sum();
+                blocks.push(ChildBlock {
+                    tag: Some(cg),
+                    w: bw,
+                    h: bh,
+                    deg,
+                    offs: grp_leaf_offsets[cg].clone(),
+                });
+            }
+            if !grp.child_leaves.is_empty() {
+                let (lw, lh, loffs) = pack_leaf_block(&grp.child_leaves, 2);
+                let deg: usize = grp.child_leaves.iter().map(|&l| node_degree[l] as usize).sum();
+                blocks.push(ChildBlock {
+                    tag: None,
+                    w: lw,
+                    h: lh,
+                    deg,
+                    offs: loffs,
+                });
+            }
+
+            let gap = group_inner_gaps[gi];
+            let b_cnt = blocks.len();
+            if b_cnt == 1 {
+                let b = blocks.pop().unwrap();
+                (b.w, b.h, b.offs)
+            } else {
+                // Sort highest-traffic hub block to the middle/bottom-center so callers surround it
+                blocks.sort_by(|a, b| b.deg.cmp(&a.deg));
+                let target_rows = if b_cnt <= 2 {
+                    let side_w = blocks[0].w + blocks[1].w + gap;
+                    let side_h = blocks[0].h.max(blocks[1].h);
+                    let stack_w = blocks[0].w.max(blocks[1].w);
+                    let stack_h = blocks[0].h + blocks[1].h + gap;
+                    let side_ar = (side_w / side_h.max(1.0) - 1.25).abs();
+                    let stack_ar = (stack_w / stack_h.max(1.0) - 1.25).abs();
+                    if stack_ar < side_ar { 2 } else { 1 }
+                } else if b_cnt >= 5 {
+                    3
+                } else {
+                    2
+                };
+
+                // Build pairwise affinity matrix between these child blocks
+                let mut b_aff = vec![vec![0usize; b_cnt]; b_cnt];
+                for i in 0..b_cnt {
+                    for j in (i + 1)..b_cnt {
+                        let w_edge = match (blocks[i].tag, blocks[j].tag) {
+                            (Some(ga), Some(gb)) => child_pair_traffic
+                                .get(&(Some(gi), ga.min(gb), ga.max(gb)))
+                                .copied()
+                                .unwrap_or(0),
+                            _ => {
+                                // Count direct edges between leaf sets
+                                let mut c = 0usize;
+                                for e in &graph.edges {
+                                    let in_i = blocks[i].offs.iter().any(|&(l, _, _)| l == e.from || l == e.to);
+                                    let in_j = blocks[j].offs.iter().any(|&(l, _, _)| l == e.from || l == e.to);
+                                    if in_i && in_j {
+                                        c += 1;
+                                    }
+                                }
+                                c
+                            }
+                        };
+                        b_aff[i][j] = w_edge;
+                        b_aff[j][i] = w_edge;
+                    }
+                }
+
+                let dims: Vec<(f32, f32)> = blocks.iter().map(|b| (b.w, b.h)).collect();
+                let (positions, tw, th) = solve_affinity_shelf_layout(
+                    &dims,
+                    &b_aff,
+                    None,
+                    target_rows,
+                    gap,
+                    gap,
+                    1.18,
+                    None,
+                );
+                let block_offs: Vec<Vec<(usize, f32, f32)>> =
+                    blocks.iter().map(|b| b.offs.clone()).collect();
+                let mut combined = Vec::new();
+                for (bi, b) in blocks.into_iter().enumerate() {
+                    let (bx, by) = positions[bi];
+                    for (li, lx, ly) in b.offs {
+                        combined.push((li, bx + lx, by + ly));
+                    }
+                }
+                compound_meta[gi] = Some(CompoundMeta {
+                    dims,
+                    aff: b_aff,
+                    block_offs,
+                    target_rows,
+                    gap,
+                    inner_w: tw,
+                    inner_h: th,
+                    y_shift: (pad_top - pad_bottom) * 0.5,
+                });
+                (tw, th, combined)
+            }
+        };
+
+        let title_chars = if !grp.stereotype.is_empty() {
+            grp.stereotype.chars().count() + 3 + grp.label.chars().count()
+        } else {
+            grp.label.chars().count()
+        };
+        let title_w = if grp.depth == 0 {
+            (title_chars as f32) * 10.6 + 52.0
+        } else {
+            (title_chars as f32) * 8.6 + 44.0
+        };
+        let total_w = (inner_w + pad_x * 2.0).max(title_w);
+        let total_h = inner_h + pad_top + pad_bottom;
+        // Shift leaf offsets slightly down by `(pad_top - pad_bottom) * 0.5` so group bbox is centered at (0, 0)
+        let y_shift = (pad_top - pad_bottom) * 0.5;
+        for (_, _, ly) in &mut offs {
+            *ly += y_shift;
+        }
+        grp_dims[gi] = (total_w, total_h);
+        grp_leaf_offsets[gi] = offs;
+    }
+
+    // Macro placement of all root groups (and any root leaves)
+    struct RootBlock {
+        rg: Option<usize>,
+        w: f32,
+        h: f32,
+        offs: Vec<(usize, f32, f32)>,
+    }
+    let mut roots: Vec<RootBlock> = Vec::new();
+    for &rg in &graph.root_groups {
+        let (rw, rh) = grp_dims[rg];
+        if rw > 0.0 {
+            roots.push(RootBlock {
+                rg: Some(rg),
+                w: rw,
+                h: rh,
+                offs: grp_leaf_offsets[rg].clone(),
+            });
+        }
+    }
+    if !graph.root_leaves.is_empty() {
+        let (lw, lh, loffs) = pack_leaf_block(&graph.root_leaves, 2);
+        roots.push(RootBlock {
+            rg: None,
+            w: lw + 24.0,
+            h: lh + 24.0,
+            offs: loffs,
+        });
+    }
+
+    let r_cnt = roots.len().max(1);
+    let mut r_aff = vec![vec![0usize; r_cnt]; r_cnt];
+    let mut total_cross_root = 0usize;
+    for i in 0..roots.len() {
+        for j in (i + 1)..roots.len() {
+            let t = match (roots[i].rg, roots[j].rg) {
+                (Some(ga), Some(gb)) => root_traffic
+                    .get(&(ga.min(gb), ga.max(gb)))
+                    .copied()
+                    .unwrap_or(0),
+                _ => 1,
+            };
+            r_aff[i][j] = t;
+            r_aff[j][i] = t;
+            total_cross_root += t;
+        }
+    }
+
+    // Traffic-proportional highway corridors between root domains (wide enough for 6-12 parallel wires + labels!)
+    let avg_seam = (total_cross_root as f32) / (r_cnt as f32).max(1.0);
+    let macro_gap_x = zone_gap.max(78.0 + (avg_seam * 5.5).min(72.0));
+    let macro_gap_y = zone_gap.max(88.0 + (avg_seam * 6.5).min(80.0));
+    let root_corridor_gap = macro_gap_x.min(macro_gap_y);
+
+    let r_dims: Vec<(f32, f32)> = roots.iter().map(|r| (r.w, r.h)).collect();
+    let best_rows = if r_cnt <= 2 {
+        1
+    } else if r_cnt <= 6 {
+        2
+    } else {
+        3
+    };
+    let (r_pos, _, _) = solve_affinity_shelf_layout(
+        &r_dims,
+        &r_aff,
+        None,
+        best_rows,
+        macro_gap_x,
+        macro_gap_y,
+        1.55,
+        None,
+    );
+
+    let mut out = vec![((0.0f32, 0.0f32), (0.0f32, 0.0f32)); n];
+    for (ri, rb) in roots.into_iter().enumerate() {
+        let (rx, ry) = r_pos[ri];
+        for (li, lx, ly) in rb.offs {
+            let px = rx + lx;
+            let py = ry + ly;
+            out[li] = ((px, py), (px, py));
+        }
+    }
+
+    // Top-down external-aware compound child re-orientation:
+    // Now that macro root domains are positioned, re-orient each compound group's child blocks
+    // within its exact reserved box so child subgroups face the external domains they connect to!
+    for gi in (0..g).rev() {
+        let Some(meta) = &compound_meta[gi] else { continue };
+        let b_cnt = meta.dims.len();
+        if b_cnt < 2 || b_cnt > 6 {
+            continue;
+        }
+        let all_leaves = &graph.groups[gi].all_leaves;
+        if all_leaves.is_empty() {
+            continue;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &li in all_leaves {
+            let (px, py) = out[li].0;
+            min_x = min_x.min(px - w[li] * 0.5);
+            max_x = max_x.max(px + w[li] * 0.5);
+            min_y = min_y.min(py - h[li] * 0.5);
+            max_y = max_y.max(py + h[li] * 0.5);
+        }
+        let gcx = (min_x + max_x) * 0.5;
+        let gcy = (min_y + max_y) * 0.5;
+
+        let mut in_group = vec![false; n];
+        for &li in all_leaves {
+            in_group[li] = true;
+        }
+        let mut leaf_block = vec![usize::MAX; n];
+        for (bi, offs) in meta.block_offs.iter().enumerate() {
+            for &(li, _, _) in offs {
+                leaf_block[li] = bi;
+            }
+        }
+        let mut ext_pulls: Vec<Vec<(f32, f32)>> = vec![Vec::new(); b_cnt];
+        for e in &graph.edges {
+            if e.from == e.to {
+                continue;
+            }
+            if in_group[e.from] && !in_group[e.to] {
+                let bi = leaf_block[e.from];
+                if bi < b_cnt {
+                    let (ex, ey) = out[e.to].0;
+                    ext_pulls[bi].push((ex - gcx, ey - gcy));
+                }
+            } else if in_group[e.to] && !in_group[e.from] {
+                let bi = leaf_block[e.to];
+                if bi < b_cnt {
+                    let (ex, ey) = out[e.from].0;
+                    ext_pulls[bi].push((ex - gcx, ey - gcy));
+                }
+            }
+        }
+        if ext_pulls.iter().all(|v| v.is_empty()) {
+            continue;
+        }
+        let (new_pos, nw, nh) = solve_affinity_shelf_layout(
+            &meta.dims,
+            &meta.aff,
+            Some(&ext_pulls),
+            meta.target_rows,
+            meta.gap,
+            meta.gap,
+            1.18,
+            Some((meta.inner_w + 4.0, meta.inner_h + 4.0)),
+        );
+        if nw > 0.0 && nw <= meta.inner_w + 4.5 && nh <= meta.inner_h + 4.5 {
+            // Re-center inside the group's inner content area (preserving y_shift already folded into gcy!)
+            let _ = meta.y_shift;
+            for (bi, offs) in meta.block_offs.iter().enumerate() {
+                let (bx, by) = new_pos[bi];
+                for &(li, lx, ly) in offs {
+                    let px = gcx + bx + lx;
+                    let py = gcy + by + ly;
+                    out[li] = ((px, py), (px, py));
+                }
+            }
+        }
+    }
+
+    // Within-group mirror & barycenter/crossing-minimizing grid-slot pass:
+    // Include ALL non-self edges (compound graphs render every edge orthogonally — never ignore
+    // cycle-breaker back_edges/residuals!) so mirror & swap passes untangle every real wire!
+    let mut active_edges: Vec<(usize, usize)> = graph
+        .edges
+        .iter()
+        .filter(|e| e.from != e.to)
+        .map(|e| (e.from, e.to))
+        .collect();
+    if active_edges.len() >= 2 {
+        let mut xs: Vec<f32> = out.iter().map(|p| p.0.0).collect();
+        let mut ys: Vec<f32> = out.iter().map(|p| p.0.1).collect();
+        for _ in 0..5 {
+            let mut improved = false;
+            // Whole-group horizontal & vertical mirror probes (for both compound & leaf groups;
+            // preserves exact bounding boxes with zero overlap!)
+            for grp in &graph.groups {
+                let leaves = &grp.all_leaves;
+                if leaves.len() < 2 {
+                    continue;
+                }
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &u in leaves {
+                    min_x = min_x.min(xs[u] - w[u] * 0.5);
+                    max_x = max_x.max(xs[u] + w[u] * 0.5);
+                    min_y = min_y.min(ys[u] - h[u] * 0.5);
+                    max_y = max_y.max(ys[u] + h[u] * 0.5);
+                }
+                let cx = (min_x + max_x) * 0.5;
+                let cy = (min_y + max_y) * 0.5;
+                // Horizontal flip
+                let (c0, w0) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                for &u in leaves {
+                    xs[u] = 2.0 * cx - xs[u];
+                }
+                let (c1, w1) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                if c1 < c0 || (c1 == c0 && w1 < w0 - 2.0) {
+                    improved = true;
+                } else {
+                    for &u in leaves {
+                        xs[u] = 2.0 * cx - xs[u];
+                    }
+                }
+                // Vertical flip
+                let (c0, w0) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                for &u in leaves {
+                    ys[u] = 2.0 * cy - ys[u];
+                }
+                let (c1, w1) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                if c1 < c0 || (c1 == c0 && w1 < w0 - 2.0) {
+                    improved = true;
+                } else {
+                    for &u in leaves {
+                        ys[u] = 2.0 * cy - ys[u];
+                    }
+                }
+            }
+            for grp in &graph.groups {
+                let leaves = &grp.child_leaves;
+                if leaves.len() < 2 {
+                    continue;
+                }
+                for a_i in 0..leaves.len() {
+                    let u = leaves[a_i];
+                    for b_i in (a_i + 1)..leaves.len() {
+                        let v = leaves[b_i];
+                        let (c0, w0) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                        xs.swap(u, v);
+                        ys.swap(u, v);
+                        let (c1, w1) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                        if c1 < c0 || (c1 == c0 && w1 < w0 - 2.0) {
+                            improved = true;
+                        } else {
+                            xs.swap(u, v);
+                            ys.swap(u, v);
+                        }
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+        for i in 0..n {
+            out[i] = ((xs[i], ys[i]), (xs[i], ys[i]));
+        }
+    }
+    active_edges.clear();
+
+    (out, group_inner_gaps, root_corridor_gap)
+}
+
+/// Arrange `k` unequal-sized rectangular blocks into `num_rows` balanced horizontal shelves,
+/// optimizing block order via exact permutation search (`k <= 6`) or greedy+2-opt (`k > 6`)
+/// to minimize weighted inter-block wire distance, aspect-ratio deviation, and row-width dead voids.
+#[allow(clippy::too_many_arguments)]
+fn solve_affinity_shelf_layout(
+    dims: &[(f32, f32)],
+    aff: &[Vec<usize>],
+    ext_pulls: Option<&[Vec<(f32, f32)>]>,
+    num_rows: usize,
+    gap_x: f32,
+    gap_y: f32,
+    target_aspect: f32,
+    max_dims: Option<(f32, f32)>,
+) -> (Vec<(f32, f32)>, f32, f32) {
+    let k = dims.len();
+    if k == 0 {
+        return (Vec::new(), 0.0, 0.0);
+    }
+    if k == 1 {
+        return (vec![(0.0, 0.0)], dims[0].0, dims[0].1);
+    }
+    let nr = num_rows.clamp(1, k);
+
+    let eval_order = |order: &[usize], split: &[usize]| -> (f32, Vec<(f32, f32)>, f32, f32) {
+        let mut row_w = vec![0.0f32; split.len()];
+        let mut row_h = vec![0.0f32; split.len()];
+        let mut cursor = 0usize;
+        for (ri, &cnt) in split.iter().enumerate() {
+            for c in 0..cnt {
+                let bi = order[cursor + c];
+                row_w[ri] += dims[bi].0 + if c > 0 { gap_x } else { 0.0 };
+                row_h[ri] = row_h[ri].max(dims[bi].1);
+            }
+            cursor += cnt;
+        }
+        let total_w = row_w.iter().copied().fold(0.0f32, f32::max);
+        let total_h: f32 = row_h.iter().sum::<f32>() + gap_y * (split.len().saturating_sub(1) as f32);
+        if let Some((mw, mh)) = max_dims {
+            if total_w > mw || total_h > mh {
+                return (f32::INFINITY, Vec::new(), total_w, total_h);
+            }
+        }
+
+        let mut pos = vec![(0.0f32, 0.0f32); k];
+        let mut cur_y = -total_h * 0.5;
+        cursor = 0;
+        for (ri, &cnt) in split.iter().enumerate() {
+            // Center each row horizontally so narrow rows never leave lopsided corners
+            let mut cur_x = -row_w[ri] * 0.5;
+            let cy = cur_y + row_h[ri] * 0.5;
+            for c in 0..cnt {
+                let bi = order[cursor + c];
+                pos[bi] = (cur_x + dims[bi].0 * 0.5, cy);
+                cur_x += dims[bi].0 + gap_x;
+            }
+            cur_y += row_h[ri] + gap_y;
+            cursor += cnt;
+        }
+
+        let mut wire_cost = 0.0f32;
+        let mut active_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for i in 0..k {
+            for j in (i + 1)..k {
+                let w_e = aff[i][j] as f32;
+                if w_e > 0.0 {
+                    let dist = (pos[i].0 - pos[j].0).abs() + (pos[i].1 - pos[j].1).abs();
+                    wire_cost += w_e * dist;
+                    active_pairs.push((i, j, w_e));
+                }
+            }
+        }
+        // External directional pull & external-vs-external crossing penalty (for top-down pass!)
+        let mut ext_cost = 0.0f32;
+        if let Some(pulls) = ext_pulls {
+            let mut ext_segs: Vec<(usize, f32, f32)> = Vec::new();
+            for bi in 0..k {
+                for &(tx, ty) in &pulls[bi] {
+                    ext_cost += ((pos[bi].0 - tx).abs() + (pos[bi].1 - ty).abs()) * 1.25;
+                    ext_segs.push((bi, tx, ty));
+                }
+            }
+            for ai in 0..ext_segs.len() {
+                let (b1, tx1, ty1) = ext_segs[ai];
+                for &(b2, tx2, ty2) in &ext_segs[(ai + 1)..] {
+                    if b1 == b2 {
+                        continue;
+                    }
+                    if strict_segments_cross(
+                        pos[b1].0, pos[b1].1, tx1, ty1,
+                        pos[b2].0, pos[b2].1, tx2, ty2,
+                    ) {
+                        ext_cost += 340.0;
+                    }
+                }
+            }
+        }
+        // Penalize macro crossings between block-to-block affinity edges!
+        let mut cross_pen = 0.0f32;
+        for ai in 0..active_pairs.len() {
+            let (u1, v1, w1) = active_pairs[ai];
+            for &(u2, v2, w2) in &active_pairs[(ai + 1)..] {
+                if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+                    continue;
+                }
+                if strict_segments_cross(
+                    pos[u1].0, pos[u1].1, pos[v1].0, pos[v1].1,
+                    pos[u2].0, pos[u2].1, pos[v2].0, pos[v2].1,
+                ) {
+                    cross_pen += (w1.min(w2)) * 420.0;
+                }
+            }
+        }
+        let aspect = total_w / total_h.max(1.0);
+        let aspect_pen = (aspect - target_aspect).abs() * 2600.0;
+        let min_rw = row_w.iter().copied().fold(f32::INFINITY, f32::min);
+        let void_pen = (total_w - min_rw).max(0.0) * 9.5;
+        // Penalize pairing very tall and very short blocks in the same row (eliminates dead voids!)
+        let mut h_void = 0.0f32;
+        let mut c2 = 0usize;
+        for (ri, &cnt) in split.iter().enumerate() {
+            for c in 0..cnt {
+                let bi = order[c2 + c];
+                h_void += (row_h[ri] - dims[bi].1).max(0.0) * (dims[bi].0 / total_w.max(1.0));
+            }
+            c2 += cnt;
+        }
+        let area_pen = (total_w * total_h).sqrt() * 2.2;
+        (wire_cost + ext_cost + cross_pen + aspect_pen + void_pen + h_void * 7.5 + area_pen, pos, total_w, total_h)
+    };
+
+    // Candidate row-count splits: for k in 4..=6 explore BOTH 2-row and 3-row balanced shelves
+    // so compound groups never leave a 500x400px empty corner!
+    let mut splits: Vec<Vec<usize>> = Vec::new();
+    if nr == 1 {
+        splits.push(vec![k]);
+    } else if k <= 6 {
+        let lo = (k / 2).max(1);
+        let hi = k - lo;
+        splits.push(vec![lo, hi]);
+        if lo != hi {
+            splits.push(vec![hi, lo]);
+        }
+        if k >= 5 && lo > 1 {
+            splits.push(vec![lo - 1, hi + 1]);
+            splits.push(vec![hi + 1, lo - 1]);
+        }
+        if k == 5 {
+            splits.push(vec![2, 2, 1]);
+            splits.push(vec![2, 1, 2]);
+            splits.push(vec![1, 2, 2]);
+        } else if k == 6 {
+            splits.push(vec![2, 2, 2]);
+        }
+    } else {
+        let base = k / nr;
+        let rem = k % nr;
+        let mut s = vec![base; nr];
+        for i in 0..rem {
+            s[i] += 1;
+        }
+        splits.push(s);
+    }
+
+    let mut best_cost = f32::INFINITY;
+    let mut best_res = (vec![(0.0f32, 0.0f32); k], 0.0f32, 0.0f32);
+
+    if k <= 6 {
+        // Exact permutation search (<= 720 permutations -> < 0.1 ms)
+        let mut perm: Vec<usize> = (0..k).collect();
+        fn next_perm(a: &mut [usize]) -> bool {
+            let n = a.len();
+            if n < 2 {
+                return false;
+            }
+            let mut i = n - 2;
+            while a[i] >= a[i + 1] {
+                if i == 0 {
+                    return false;
+                }
+                i -= 1;
+            }
+            let mut j = n - 1;
+            while a[j] <= a[i] {
+                j -= 1;
+            }
+            a.swap(i, j);
+            a[i + 1..].reverse();
+            true
+        }
+        loop {
+            for split in &splits {
+                let (c, pos, tw, th) = eval_order(&perm, split);
+                if c < best_cost {
+                    best_cost = c;
+                    best_res = (pos, tw, th);
+                }
+            }
+            if !next_perm(&mut perm) {
+                break;
+            }
+        }
+    } else {
+        // 2-opt swap hill climbing for k > 6
+        let mut order: Vec<usize> = (0..k).collect();
+        for split in &splits {
+            let (mut cur_c, mut cur_pos, mut cur_tw, mut cur_th) = eval_order(&order, split);
+            for _ in 0..8 {
+                let mut improved = false;
+                for i in 0..k {
+                    for j in (i + 1)..k {
+                        order.swap(i, j);
+                        let (nc, npos, ntw, nth) = eval_order(&order, split);
+                        if nc + 1e-3 < cur_c {
+                            cur_c = nc;
+                            cur_pos = npos;
+                            cur_tw = ntw;
+                            cur_th = nth;
+                            improved = true;
+                        } else {
+                            order.swap(i, j);
+                        }
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+            if cur_c < best_cost {
+                best_cost = cur_c;
+                best_res = (cur_pos, cur_tw, cur_th);
+            }
+        }
+    }
+    best_res
 }
 
 /// Compute balanced 2D cluster-grid & intra-cluster serpentine seed positions for large/deep

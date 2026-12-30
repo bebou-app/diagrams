@@ -24,7 +24,7 @@ use topo_core::scene::Scene;
 use topo_core::svg::scene_to_svg;
 use topo_core::themes::{Rgba, ThemeId};
 
-const ALL_FIXTURES: [&str; 18] = [
+const ALL_FIXTURES: [&str; 19] = [
     "01_multi_cloud.d2",
     "02_security_zero_trust.d2",
     "03_k8s_mesh.d2",
@@ -43,6 +43,7 @@ const ALL_FIXTURES: [&str; 18] = [
     "16_crossing_stress.d2",
     "17_sketch_paper.d2",
     "18_icon_card_blueprint.d2",
+    "19_ecosystem_scale_stress.d2",
 ];
 
 fn load_fonts() -> FontRegistry {

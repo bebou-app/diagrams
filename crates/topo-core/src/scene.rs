@@ -589,11 +589,24 @@ fn layout_legend(
     sketch_mode: bool,
     in_world_space: bool,
 ) -> SceneLegend {
-    let usable_w = (box_w - 28.0).max(140.0);
-    let font_style = if sketch_mode {
-        FontStyle::sketch(500, 10.5)
+    // Scale up legend typography smoothly on large executive canvases (> 2000px wide)
+    // while keeping all small/medium diagrams 100% identical to v0.2.0!
+    let macro_scale = if in_world_space {
+        ((box_w - 2000.0) / 1400.0).clamp(0.0, 1.0)
     } else {
-        FontStyle::ui(500, 10.5)
+        0.0
+    };
+    let usable_w = (box_w - 28.0).max(140.0);
+    let font_size = 10.5 + macro_scale * 4.5;
+    let row_h = 22.0 + macro_scale * 10.0;
+    let line_len = 22.0 + macro_scale * 8.0;
+    let dot_r = 4.5 + macro_scale * 1.8;
+    let swatch_w = 12.0 + macro_scale * 4.0;
+    let swatch_h = 10.0 + macro_scale * 3.0;
+    let font_style = if sketch_mode {
+        FontStyle::sketch(500, font_size)
+    } else {
+        FontStyle::ui(500, font_size)
     };
     let text_color = col(theme.hud_text);
     let edge_color = col(theme.edge_color);
@@ -615,11 +628,12 @@ fn layout_legend(
         width: f32,
     }
 
+    let item_gap = 16.0 + macro_scale * 10.0;
     let mut pending: Vec<PendingItem> = Vec::with_capacity(legend.lines.len() + legend.colors.len());
     for l in &legend.lines {
-        let max_lw = (usable_w - 44.0).max(24.0);
+        let max_lw = (usable_w - (line_len + 22.0)).max(24.0);
         let (fitted, mw, truncated) = fonts.fit_text(&l.label, max_lw, font_style);
-        let w = (30.0 + mw + 16.0).min(usable_w);
+        let w = (line_len + 8.0 + mw + item_gap).min(usable_w);
         pending.push(PendingItem {
             is_line: true,
             line_kind: l.kind,
@@ -636,7 +650,8 @@ fn layout_legend(
         let max_lw = (usable_w - 34.0).max(24.0);
         let (fitted, mw, truncated) = fonts.fit_text(&c.label, max_lw, font_style);
         let is_anchor = c.kind == crate::semantics::ClassEntryKind::Anchor;
-        let w = (18.0 + mw + 16.0).min(usable_w);
+        let glyph_w = if is_anchor { swatch_w + 6.0 } else { dot_r * 2.0 + 8.0 };
+        let w = (glyph_w + mw + item_gap).min(usable_w);
         pending.push(PendingItem {
             is_line: false,
             line_kind: LegendLineKind::Solid,
@@ -650,12 +665,12 @@ fn layout_legend(
         });
     }
 
-    let mut rows: Vec<Vec<PendingItem>> = Vec::new();
+    let mut rows: Vec<(Vec<PendingItem>, f32)> = Vec::new();
     let mut cur_row: Vec<PendingItem> = Vec::new();
     let mut cur_w = 0.0f32;
     for item in pending {
         if !cur_row.is_empty() && cur_w + item.width > usable_w {
-            rows.push(cur_row);
+            rows.push((cur_row, cur_w));
             cur_row = vec![item];
             cur_w = cur_row[0].width;
         } else {
@@ -664,15 +679,21 @@ fn layout_legend(
         }
     }
     if !cur_row.is_empty() {
-        rows.push(cur_row);
+        rows.push((cur_row, cur_w));
     }
 
-    let total_h = rows.len() as f32 * 22.0 + 18.0;
+    let pad_y = 18.0 + macro_scale * 8.0;
+    let total_h = rows.len() as f32 * row_h + pad_y;
     let mut items = Vec::new();
 
-    for (ri, row) in rows.into_iter().enumerate() {
-        let mut cx = box_x + 14.0;
-        let cy = box_y + 19.0 + ri as f32 * 22.0;
+    for (ri, (row, rw)) in rows.into_iter().enumerate() {
+        let row_vis_w = (rw - item_gap).max(0.0);
+        let mut cx = if macro_scale > 0.05 {
+            box_x + ((box_w - row_vis_w) * 0.5).max(14.0)
+        } else {
+            box_x + 14.0
+        };
+        let cy = box_y + pad_y * 0.5 + row_h * 0.5 + ri as f32 * row_h;
         for item in row {
             let (glyph, text_x) = if item.is_line {
                 (
@@ -680,29 +701,29 @@ fn layout_legend(
                         line_kind: item.line_kind,
                         x: cx,
                         y: cy,
-                        len: 22.0,
+                        len: line_len,
                         color: item.color,
                     },
-                    cx + 29.0,
+                    cx + line_len + 7.0,
                 )
             } else if item.is_anchor {
                 (
                     SceneLegendGlyph::AnchorSwatch {
-                        rect: Rect::new(cx, cy - 5.0, cx + 12.0, cy + 5.0),
+                        rect: Rect::new(cx, cy - swatch_h * 0.5, cx + swatch_w, cy + swatch_h * 0.5),
                         fill: item.color,
                         stroke: if theme.dark { anchor_stroke } else { item.color },
                     },
-                    cx + 17.0,
+                    cx + swatch_w + 5.0,
                 )
             } else {
                 (
                     SceneLegendGlyph::ColorDot {
-                        cx: cx + 5.0,
+                        cx: cx + dot_r,
                         cy,
-                        r: 4.5,
+                        r: dot_r,
                         color: item.color,
                     },
-                    cx + 15.0,
+                    cx + dot_r * 2.0 + 6.0,
                 )
             };
             items.push(SceneLegendItem {
@@ -854,6 +875,12 @@ pub fn build_scene(
     };
 
     // 1. Groups (sorted outer-to-inner by depth)
+    let has_nested_groups = graph.groups.iter().any(|g| !g.child_groups.is_empty());
+    let macro_group_scale = if has_nested_groups && bounds.width() > 2000.0 {
+        ((bounds.width() - 2000.0) / 1400.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut group_order: Vec<usize> = (0..graph.groups.len()).collect();
     group_order.sort_by_key(|&i| graph.groups[i].depth);
     let mut groups = Vec::with_capacity(group_order.len());
@@ -890,8 +917,12 @@ pub fn build_scene(
         };
         let stroke_width = if is_hovered {
             1.85
+        } else if macro_group_scale > 0.05 && gm.depth == 0 {
+            1.75
         } else if has_sem {
             1.5
+        } else if macro_group_scale > 0.05 && gm.depth > 0 {
+            1.1
         } else {
             1.2
         };
@@ -953,10 +984,19 @@ pub fn build_scene(
             gm.label.clone()
         };
         let title_upper = raw_title.to_uppercase();
-        let title_style = if opts.sketch_mode {
-            FontStyle::sketch(600, 11.5)
+        let (title_size, title_weight) = if macro_group_scale > 0.05 {
+            if gm.depth == 0 {
+                (11.0 + macro_group_scale * 5.0, 700u16)
+            } else {
+                (11.0 + macro_group_scale * 1.5, 600u16)
+            }
         } else {
-            FontStyle::ui(600, 11.0)
+            (if opts.sketch_mode { 11.5 } else { 11.0 }, 600u16)
+        };
+        let title_style = if opts.sketch_mode {
+            FontStyle::sketch(title_weight, title_size)
+        } else {
+            FontStyle::ui(title_weight, title_size)
         };
         let title_color = if has_sem {
             col(&resolved_sem)
@@ -965,11 +1005,16 @@ pub fn build_scene(
         };
         let on_border = theme.group_header_bg != "transparent" && !is_deployment;
         let max_title_w = (gb.width() - 28.0).max(24.0);
+        let inside_y = if macro_group_scale > 0.05 && gm.depth == 0 {
+            gb.min_y + 22.0
+        } else {
+            gb.min_y + 19.0
+        };
         let title_run = make_text_run(
             fonts,
             &title_upper,
             gb.min_x + 18.0,
-            if on_border { gb.min_y } else { gb.min_y + 19.0 },
+            if on_border { gb.min_y } else { inside_y },
             max_title_w,
             title_style,
             title_color,
@@ -978,12 +1023,17 @@ pub fn build_scene(
         );
         let (title_bg_rect, title_bg_color) = if on_border {
             let tw = title_run.measured_w + 14.0;
+            let bg_half_h = if macro_group_scale > 0.05 && gm.depth == 0 {
+                12.5
+            } else {
+                9.0
+            };
             (
                 Some(Rect::new(
                     gb.min_x + 12.0,
-                    gb.min_y - 9.0,
+                    gb.min_y - bg_half_h,
                     gb.min_x + 12.0 + tw,
-                    gb.min_y + 9.0,
+                    gb.min_y + bg_half_h,
                 )),
                 Some(col(theme.group_header_bg)),
             )
