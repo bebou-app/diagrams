@@ -1,0 +1,30 @@
+# @bebou theme: blueprint
+# @bebou card: icon
+# @bebou routing: curved
+# @bebou legend: on
+# @bebou preset: clustered
+
+# Blueprint theme + icon-card style + curved Bezier routing
+gw: Edge Router {
+  icon: aws/cloudfront
+  class: anchor
+}
+
+core: Compute Fabric {
+  alb: Load Balancer { icon: aws/alb }
+  pod_a: Worker Alpha { icon: k8s/pod }
+  pod_b: Worker Beta { icon: k8s/pod }
+}
+
+storage: Storage Tier {
+  db: Primary RDS { icon: aws/rds; shape: cylinder }
+  obj: Cold Store { icon: aws/s3; shape: cylinder }
+}
+
+gw -> core.alb: HTTPS { class: network }
+core.alb -> core.pod_a: gRPC { class: rpc }
+core.alb -> core.pod_b: gRPC { class: rpc }
+core.pod_a -> storage.db: SQL { class: data }
+core.pod_b -> storage.db: SQL { class: data }
+core.pod_a -> storage.obj: Archive { style.stroke-dash: 4; class: event }
+core.pod_b -> storage.obj: Snapshot { style.stroke-dash: 4; class: event }

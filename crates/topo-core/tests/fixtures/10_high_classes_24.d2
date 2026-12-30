@@ -1,0 +1,62 @@
+# @bebou legend: on
+# @bebou preset: clustered
+# @bebou routing: step
+
+# 24 distinct semantic classes stress-testing OKLab ΔE >= 7.0, WCAG >= 4.0 & multi-row legend wrap
+hub: Core Router {
+  icon: k8s/ingress
+  class: anchor
+}
+
+plane_a: Plane A {
+  n01: Svc 01 { icon: k8s/pod }
+  n02: Svc 02 { icon: k8s/pod }
+  n03: Svc 03 { icon: k8s/pod }
+  n04: Svc 04 { icon: k8s/pod }
+  n05: Svc 05 { icon: k8s/pod }
+  n06: Svc 06 { icon: k8s/pod }
+}
+
+plane_b: Plane B {
+  n07: Svc 07 { icon: aws/lambda }
+  n08: Svc 08 { icon: aws/lambda }
+  n09: Svc 09 { icon: aws/lambda }
+  n10: Svc 10 { icon: aws/lambda }
+  n11: Svc 11 { icon: aws/lambda }
+  n12: Svc 12 { icon: aws/lambda }
+}
+
+plane_c: Plane C {
+  n13: Store 13 { icon: aws/rds; shape: cylinder }
+  n14: Store 14 { icon: aws/s3; shape: cylinder }
+  n15: Store 15 { icon: gcp/bigquery; shape: cylinder }
+  n16: Store 16 { icon: aws/rds; shape: cylinder }
+}
+
+hub -> plane_a.n01: e01 { class: ingress }
+hub -> plane_a.n02: e02 { class: auth }
+hub -> plane_a.n03: e03 { class: billing }
+hub -> plane_a.n04: e04 { class: search }
+hub -> plane_a.n05: e05 { class: catalog }
+hub -> plane_a.n06: e06 { class: pricing }
+
+hub -> plane_b.n07: e07 { class: shipping }
+hub -> plane_b.n08: e08 { class: fraud }
+hub -> plane_b.n09: e09 { class: notify }
+hub -> plane_b.n10: e10 { class: webhook }
+hub -> plane_b.n11: e11 { class: batch }
+hub -> plane_b.n12: e12 { class: stream }
+
+plane_a.n01 -> plane_c.n13: e13 { class: sql }
+plane_a.n02 -> plane_c.n13: e14 { class: cache }
+plane_a.n03 -> plane_c.n14: e15 { class: archive }
+plane_a.n04 -> plane_c.n15: e16 { class: analytics }
+plane_a.n05 -> plane_c.n16: e17 { class: replica }
+plane_a.n06 -> plane_c.n14: e18 { class: snapshot }
+
+plane_b.n07 -> plane_c.n13: e19 { class: audit }
+plane_b.n08 -> plane_c.n15: e20 { class: telemetry }
+plane_b.n09 -> plane_c.n16: e21 { class: metric }
+plane_b.n10 -> plane_c.n14: e22 { class: trace }
+plane_b.n11 -> plane_c.n15: e23 { class: backup }
+plane_b.n12 -> plane_c.n16: e24 { class: failover }

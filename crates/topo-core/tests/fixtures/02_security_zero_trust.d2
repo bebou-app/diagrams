@@ -1,0 +1,39 @@
+# Zero-Trust network & security boundaries
+edge: Untrusted · Edge DMZ {
+  class: untrusted
+  client: External Client { icon: sec/user }
+  waf: AWS WAF & DDoS { icon: aws/waf; class: untrusted }
+  armor: Cloud Armor { icon: gcp/armor; class: untrusted }
+}
+
+iam: Identity & Policy Plane {
+  entra: Entra ID (IdP) { icon: azure/entra; class: anchor }
+  bastion: Zero-Trust Proxy { icon: sec/bastion; class: anchor }
+  kms: KMS & Vault CA { icon: aws/kms }
+}
+
+enclave: Private Enclave · No Public IP {
+  class: trusted
+  np: K8s NetworkPolicy { icon: k8s/np }
+  app: Workload Pods { icon: k8s/pod }
+  db: Encrypted DB { icon: aws/rds; shape: cylinder }
+}
+
+soc: Detection & Audit {
+  siem: Azure Sentinel { icon: azure/sentinel }
+  audit: Immutable WORM { icon: aws/s3; shape: cylinder }
+}
+
+edge.client -> edge.waf: HTTPS untrusted { class: untrusted }
+edge.waf -> edge.armor: Scrubbed L7 { class: untrusted }
+edge.armor -> iam.bastion: TLS 1.3 { class: network }
+edge.client -> iam.entra: Passkey + MFA { class: auth }
+iam.entra -> iam.bastion: Short-lived OIDC { class: auth }
+iam.kms -> iam.bastion: Ephemeral Cert { style.stroke-dash: 4; class: auth }
+iam.bastion -> enclave.np: mTLS SPIFFE { class: trusted }
+enclave.np -> enclave.app: Allow :8443 { class: trusted }
+enclave.app -> enclave.db: TLS + KMS DEK { class: data }
+iam.kms -> enclave.db: Envelope Key { style.stroke-dash: 4; class: auth }
+enclave.app -> soc.siem: eBPF Telemetry { style.stroke-dash: 4; class: telemetry }
+iam.bastion -> soc.siem: Auth Events { style.stroke-dash: 4; class: telemetry }
+soc.siem -> soc.audit: Signed Archive { class: telemetry }

@@ -1,0 +1,15 @@
+[package]
+name = "topo-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly studio bindings for Bebou Diagrams wrapping topo-core::DiagramEngine."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+topo-core = { path = "../topo-core" }
+wasm-bindgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true

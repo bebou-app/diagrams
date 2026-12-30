@@ -1,0 +1,148 @@
+# 60-node clustered graph testing Barnes-Hut (N > 48) scaling & compactness
+c0: Cluster 0 · Edge {
+  n0: Edge 0 { icon: k8s/ingress; class: anchor }
+  n1: Edge 1 { icon: k8s/pod }
+  n2: Edge 2 { icon: k8s/pod }
+  n3: Edge 3 { icon: k8s/pod }
+  n4: Edge 4 { icon: k8s/pod }
+  n5: Edge 5 { icon: k8s/pod }
+  n6: Edge 6 { icon: k8s/pod }
+  n7: Edge 7 { icon: k8s/pod }
+  n8: Edge 8 { icon: k8s/pod }
+  n9: Edge 9 { icon: k8s/svc }
+}
+
+c1: Cluster 1 · Auth {
+  n0: Auth 0 { icon: azure/entra }
+  n1: Auth 1 { icon: k8s/pod }
+  n2: Auth 2 { icon: k8s/pod }
+  n3: Auth 3 { icon: k8s/pod }
+  n4: Auth 4 { icon: k8s/pod }
+  n5: Auth 5 { icon: k8s/pod }
+  n6: Auth 6 { icon: k8s/pod }
+  n7: Auth 7 { icon: k8s/pod }
+  n8: Auth 8 { icon: k8s/pod }
+  n9: Auth 9 { icon: aws/kms }
+}
+
+c2: Cluster 2 · Core {
+  n0: Core 0 { icon: k8s/deploy }
+  n1: Core 1 { icon: k8s/pod }
+  n2: Core 2 { icon: k8s/pod }
+  n3: Core 3 { icon: k8s/pod }
+  n4: Core 4 { icon: k8s/pod }
+  n5: Core 5 { icon: k8s/pod }
+  n6: Core 6 { icon: k8s/pod }
+  n7: Core 7 { icon: k8s/pod }
+  n8: Core 8 { icon: k8s/pod }
+  n9: Core 9 { icon: aws/rds; shape: cylinder }
+}
+
+c3: Cluster 3 · Billing {
+  n0: Bill 0 { icon: k8s/deploy }
+  n1: Bill 1 { icon: k8s/pod }
+  n2: Bill 2 { icon: k8s/pod }
+  n3: Bill 3 { icon: k8s/pod }
+  n4: Bill 4 { icon: k8s/pod }
+  n5: Bill 5 { icon: k8s/pod }
+  n6: Bill 6 { icon: k8s/pod }
+  n7: Bill 7 { icon: k8s/pod }
+  n8: Bill 8 { icon: k8s/pod }
+  n9: Bill 9 { icon: aws/rds; shape: cylinder }
+}
+
+c4: Cluster 4 · Data {
+  n0: Data 0 { icon: gcp/pubsub; shape: queue }
+  n1: Data 1 { icon: gcp/gke }
+  n2: Data 2 { icon: gcp/gke }
+  n3: Data 3 { icon: gcp/gke }
+  n4: Data 4 { icon: gcp/gke }
+  n5: Data 5 { icon: gcp/gke }
+  n6: Data 6 { icon: gcp/gke }
+  n7: Data 7 { icon: gcp/gke }
+  n8: Data 8 { icon: gcp/gke }
+  n9: Data 9 { icon: gcp/bigquery; shape: cylinder }
+}
+
+c5: Cluster 5 · Ops {
+  n0: Ops 0 { icon: azure/sentinel }
+  n1: Ops 1 { icon: k8s/pod }
+  n2: Ops 2 { icon: k8s/pod }
+  n3: Ops 3 { icon: k8s/pod }
+  n4: Ops 4 { icon: k8s/pod }
+  n5: Ops 5 { icon: k8s/pod }
+  n6: Ops 6 { icon: k8s/pod }
+  n7: Ops 7 { icon: k8s/pod }
+  n8: Ops 8 { icon: k8s/pod }
+  n9: Ops 9 { icon: aws/s3; shape: cylinder }
+}
+
+c0.n0 -> c0.n1: RPC { class: network }
+c0.n1 -> c0.n2: RPC { class: network }
+c0.n2 -> c0.n3: RPC { class: network }
+c0.n3 -> c0.n4: RPC { class: network }
+c0.n4 -> c0.n5: RPC { class: network }
+c0.n5 -> c0.n6: RPC { class: network }
+c0.n6 -> c0.n7: RPC { class: network }
+c0.n7 -> c0.n8: RPC { class: network }
+c0.n8 -> c0.n9: RPC { class: network }
+
+c1.n0 -> c1.n1: OIDC { class: auth }
+c1.n1 -> c1.n2: OIDC { class: auth }
+c1.n2 -> c1.n3: OIDC { class: auth }
+c1.n3 -> c1.n4: OIDC { class: auth }
+c1.n4 -> c1.n5: OIDC { class: auth }
+c1.n5 -> c1.n6: OIDC { class: auth }
+c1.n6 -> c1.n7: OIDC { class: auth }
+c1.n7 -> c1.n8: OIDC { class: auth }
+c1.n8 -> c1.n9: KMS { class: auth }
+
+c2.n0 -> c2.n1: gRPC { class: network }
+c2.n1 -> c2.n2: gRPC { class: network }
+c2.n2 -> c2.n3: gRPC { class: network }
+c2.n3 -> c2.n4: gRPC { class: network }
+c2.n4 -> c2.n5: gRPC { class: network }
+c2.n5 -> c2.n6: gRPC { class: network }
+c2.n6 -> c2.n7: gRPC { class: network }
+c2.n7 -> c2.n8: gRPC { class: network }
+c2.n8 -> c2.n9: SQL { class: data }
+
+c3.n0 -> c3.n1: RPC { class: network }
+c3.n1 -> c3.n2: RPC { class: network }
+c3.n2 -> c3.n3: RPC { class: network }
+c3.n3 -> c3.n4: RPC { class: network }
+c3.n4 -> c3.n5: RPC { class: network }
+c3.n5 -> c3.n6: RPC { class: network }
+c3.n6 -> c3.n7: RPC { class: network }
+c3.n7 -> c3.n8: RPC { class: network }
+c3.n8 -> c3.n9: ACID { class: data }
+
+c4.n0 -> c4.n1: Stream { class: event }
+c4.n1 -> c4.n2: Stream { class: event }
+c4.n2 -> c4.n3: Stream { class: event }
+c4.n3 -> c4.n4: Stream { class: event }
+c4.n4 -> c4.n5: Stream { class: event }
+c4.n5 -> c4.n6: Stream { class: event }
+c4.n6 -> c4.n7: Stream { class: event }
+c4.n7 -> c4.n8: Stream { class: event }
+c4.n8 -> c4.n9: Load { class: data }
+
+c5.n0 -> c5.n1: Trace { class: telemetry }
+c5.n1 -> c5.n2: Trace { class: telemetry }
+c5.n2 -> c5.n3: Trace { class: telemetry }
+c5.n3 -> c5.n4: Trace { class: telemetry }
+c5.n4 -> c5.n5: Trace { class: telemetry }
+c5.n5 -> c5.n6: Trace { class: telemetry }
+c5.n6 -> c5.n7: Trace { class: telemetry }
+c5.n7 -> c5.n8: Trace { class: telemetry }
+c5.n8 -> c5.n9: Archive { class: telemetry }
+
+c0.n9 -> c1.n0: Auth { class: auth }
+c0.n9 -> c2.n0: Ingress { class: network }
+c1.n9 -> c2.n0: Cert { style.stroke-dash: 4; class: auth }
+c2.n9 -> c3.n0: Charge { class: network }
+c2.n5 -> c4.n0: CDC { style.stroke-dash: 4; class: event }
+c3.n5 -> c4.n0: Ledger { style.stroke-dash: 4; class: event }
+c2.n7 -> c5.n0: OTel { style.stroke-dash: 4; class: telemetry }
+c3.n7 -> c5.n0: OTel { style.stroke-dash: 4; class: telemetry }
+c4.n9 -> c5.n0: Metrics { style.stroke-dash: 4; class: telemetry }

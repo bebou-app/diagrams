@@ -1,0 +1,59 @@
+# Pedagogic diagram: Transformer (Attention Is All You Need)
+inputs: Input Tokens {
+  icon: ml/tokens
+  class: anchor
+}
+in_emb: Embedding + Pos {
+  icon: ml/embed
+}
+
+encoder: Encoder Block · × N {
+  attn: Multi-Head Self-Attn { icon: ml/attn }
+  norm1: Add & Norm { icon: ml/norm }
+  ffn: Feed-Forward MLP { icon: ml/ffn }
+  norm2: Add & Norm { icon: ml/norm }
+}
+
+targets: Shifted Targets {
+  icon: ml/tokens
+  class: anchor
+}
+out_emb: Output Embed + Pos {
+  icon: ml/embed
+}
+
+decoder: Decoder Block · × N {
+  mask: Masked Self-Attn { icon: ml/attn; class: causal-mask }
+  norm1: Add & Norm { icon: ml/norm }
+  cross: Cross-Attention { icon: ml/attn; class: kv-memory }
+  norm2: Add & Norm { icon: ml/norm }
+  ffn: Feed-Forward MLP { icon: ml/ffn }
+  norm3: Add & Norm { icon: ml/norm }
+}
+
+head: Linear + Softmax {
+  icon: ml/softmax
+  class: anchor
+}
+
+inputs -> in_emb: Token IDs { class: tensor }
+in_emb -> encoder.attn: Q, K, V (d=512) { class: tensor }
+in_emb -> encoder.norm1: Residual + { style.stroke-dash: 4; class: residual }
+encoder.attn -> encoder.norm1: Context { class: tensor }
+encoder.norm1 -> encoder.ffn: H1 { class: tensor }
+encoder.norm1 -> encoder.norm2: Residual + { style.stroke-dash: 4; class: residual }
+encoder.ffn -> encoder.norm2: H2 { class: tensor }
+
+encoder.norm2 -> decoder.cross: K, V Memory { class: kv-memory }
+
+targets -> out_emb: Target IDs { class: tensor }
+out_emb -> decoder.mask: Causal Mask { class: causal-mask }
+out_emb -> decoder.norm1: Residual + { style.stroke-dash: 4; class: residual }
+decoder.mask -> decoder.norm1: Masked { class: tensor }
+decoder.norm1 -> decoder.cross: Q Query { class: tensor }
+decoder.norm1 -> decoder.norm2: Residual + { style.stroke-dash: 4; class: residual }
+decoder.cross -> decoder.norm2: Aligned { class: tensor }
+decoder.norm2 -> decoder.ffn: Z1 { class: tensor }
+decoder.norm2 -> decoder.norm3: Residual + { style.stroke-dash: 4; class: residual }
+decoder.ffn -> decoder.norm3: Z2 { class: tensor }
+decoder.norm3 -> head: Logits -> Probs { class: tensor }

@@ -1,8 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import type { PinnedNodePosition } from '@/lib/bebouTags';
-import type { NodeMeta } from '@/lib/types';
+import type { NodeMeta, PinnedNodePosition } from '@/lib/types';
 
 interface StalePinBannerProps {
   stalePins: readonly PinnedNodePosition[];

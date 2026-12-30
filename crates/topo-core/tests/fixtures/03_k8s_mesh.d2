@@ -1,0 +1,39 @@
+# Cyclic microservice mesh (non-DAG topology)
+gw: API Gateway {
+  icon: k8s/ingress
+  class: anchor
+}
+
+core: Namespace · core {
+  auth: Auth Service { icon: k8s/svc }
+  users: Users API { icon: k8s/pod }
+  orders: Orders API { icon: k8s/pod }
+  cache: Redis Cluster { icon: aws/rds; shape: cylinder }
+}
+
+pay: Namespace · payments {
+  billing: Billing Engine { icon: k8s/deploy }
+  fraud: Fraud Scorer { icon: gcp/gke }
+  ledger: Ledger DB { icon: aws/rds; shape: cylinder }
+}
+
+bus: Events & Observability {
+  kafka: Kafka Broker { icon: gcp/pubsub; shape: queue }
+  siem: OTel Collector { icon: azure/sentinel }
+}
+
+gw -> core.auth: Verify { class: auth }
+gw -> core.users: REST { class: rpc }
+gw -> core.orders: gRPC { class: rpc }
+core.orders <-> core.users: Profile RPC { class: rpc }
+core.orders <-> pay.billing: Charge RPC { class: rpc }
+core.auth <-> core.cache: Session { class: auth }
+core.users -> core.cache: Read-Through { class: data }
+pay.billing -> pay.fraud: Risk Score { class: event }
+pay.fraud -> core.users: History { class: rpc }
+pay.billing -> pay.ledger: ACID Write { class: data }
+core.orders -> bus.kafka: OrderCreated { style.stroke-dash: 4; class: event }
+pay.billing -> bus.kafka: PaymentSettled { style.stroke-dash: 4; class: event }
+bus.kafka -> core.orders: Retry DLQ { style.stroke-dash: 4; class: event }
+core.orders -> bus.siem: Traces { style.stroke-dash: 4; class: telemetry }
+pay.billing -> bus.siem: Traces { style.stroke-dash: 4; class: telemetry }

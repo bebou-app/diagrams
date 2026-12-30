@@ -1,0 +1,27 @@
+# @bebou theme: paper
+# @bebou sketch: on
+# @bebou card: stripe
+# @bebou legend: on
+# @bebou preset: flow
+
+# Paper theme + hand-drawn sketch mode + stripe card style
+idea: User Request {
+  icon: sec/user
+  class: anchor
+}
+
+desk: Triage Desk {
+  triage: Classify { icon: agent/brain }
+  route: Assign { icon: net/router }
+}
+
+out: Resolution {
+  reply: Draft Reply { icon: agent/doc }
+  done: Closed { icon: agent/check }
+}
+
+idea -> desk.triage: Ticket { class: intake }
+desk.triage -> desk.route: Priority { class: workflow }
+desk.route -> out.reply: Context { class: workflow }
+out.reply -> out.done: Verify { class: resolved }
+out.done -> idea: Follow-up { style.stroke-dash: 4; class: feedback }

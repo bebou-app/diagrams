@@ -3,93 +3,135 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HelpMenu from '@/components/HelpMenu';
 import StalePinBanner from '@/components/StalePinBanner';
-import {
-  DEFAULT_BEBOU_CONFIG,
-  collectPinnedPositions,
-  detectDiagramSyntax,
-  emptyParsedBebouConfig,
-  findStaleBebouPosTags,
-  parseBebouConfig,
-  parsedConfigFromLive,
-  rebindBebouPosTag,
-  removeBebouPosTags,
-  resolveConfigFromTags,
-  stripBebouPosTags,
-  syncBebouConfigTags,
-  syncLiveBebouPosTags,
-  type BebouDiagramConfig,
-  type ParsedBebouConfig,
-  type PinnedNodePosition,
-} from '@/lib/bebouTags';
 import { EXAMPLES } from '@/lib/examples';
-import {
-  buildSvgString,
-  exportDiagramPDF,
-  exportDiagramPNG,
-  exportDiagramSVG,
-  renderDiagramToDataUrl,
-  type RenderDataUrlOptions,
-} from '@/lib/export';
-import {
-  computeFitCamera,
-  parseDiagramUrlParams,
-  settleEngineLayout,
-  syncLabelSizesToEngine,
-  syncNodeSizesToEngine,
-} from '@/lib/headless';
-import { preloadIcons } from '@/lib/icons';
-import { renderDiagram } from '@/lib/renderer';
-import {
-  SKETCH_FONT_FAMILY,
-  buildClassPalette,
-  computeLegendData,
-  getThemeSwatches,
-  pickReadableTextColor,
-} from '@/lib/semantics';
 import { matchGlobalShortcut } from '@/lib/shortcuts';
-import { FORCE_PRESETS, PRESET_LIST, THEME_LIST, THEMES } from '@/lib/themes';
+import { parseDiagramUrlParams } from '@/lib/urlParams';
 import type {
   Camera,
+  DiagramTheme,
+  ExportPngOptions,
   FlowAxis,
   ForceParams,
-  FrameGeometry,
+  ForcePreset,
   GraphMetadata,
+  LegendData,
+  LoadOptions,
   NodeCardStyle,
+  PinnedNodePosition,
   PresetId,
+  ResolvedClassPalette,
   RoutingMode,
   ThemeId,
+  ThemeWithSwatches,
 } from '@/lib/types';
-import { TopoEngineClient } from '@/lib/wasm';
+import { CanvasBlitter, TopoStudioClient } from '@/lib/wasmCanvas';
 
 const FIXED_DT = 1 / 120;
 const LEGEND_INLINE_LIMIT = 8;
+const SKETCH_FONT_FAMILY =
+  '"Virgil", "Chalkboard SE", "Noteworthy", "Bradley Hand", cursive, system-ui';
 
-type DragState =
-  | { kind: 'pan'; startX: number; startY: number; camX: number; camY: number }
-  | { kind: 'node'; idx: number; ox: number; oy: number; moved: boolean; wasPinned: boolean }
-  | {
-      kind: 'group';
-      gidx: number;
-      lastWx: number;
-      lastWy: number;
-      moved: boolean;
-      pinnedBefore: PinnedNodePosition[];
-    };
+const EMPTY_META: GraphMetadata = { nodes: [], groups: [], edges: [], warnings: [] };
+const EMPTY_PALETTE: ResolvedClassPalette = {
+  entries: [],
+  colorByKey: {},
+  defaultColorByKey: {},
+  labelByKey: {},
+};
+const EMPTY_LEGEND: LegendData = { lines: [], colors: [], isEmpty: true };
+const DEFAULT_FORCES: ForceParams = {
+  repulsion: 5400,
+  springLen: 190,
+  groupCohesion: 0.16,
+  zoneGap: 48,
+  flowAxis: 0,
+  flowBias: 0,
+  edgeRepulsion: 1,
+};
+
+// Minimal neutral placeholder used only during the initial async WASM load frame.
+const FALLBACK_THEME: DiagramTheme = {
+  id: 'swiss',
+  name: 'Swiss Tech',
+  dark: false,
+  canvasBg: '#FFFFFF',
+  gridColor: '#E8E8EE',
+  gridType: 'dots',
+  groupFill: 'rgba(247, 247, 250, 0.88)',
+  groupFillNested: 'rgba(239, 240, 246, 0.72)',
+  groupStroke: '#C6C6D0',
+  groupDash: [5, 4],
+  groupRadius: 12,
+  groupHeaderBg: '#FFFFFF',
+  groupTitle: '#18181B',
+  nodeFill: '#FFFFFF',
+  nodeStroke: '#18181B',
+  nodeStrokeWidth: 1.3,
+  nodeShadow: 'rgba(24, 24, 27, 0.04)',
+  nodeText: '#09090B',
+  nodeSub: '#71717A',
+  anchorFill: '#18181B',
+  anchorStroke: '#18181B',
+  anchorText: '#FAFAFA',
+  anchorSub: '#A1A1AA',
+  edgeColor: '#52525B',
+  edgeWidth: 1.45,
+  labelBg: '#F4F4F6',
+  labelBorder: '#D4D4DC',
+  labelText: '#18181B',
+  okColor: '#15803D',
+  warnColor: '#DC2626',
+  dangerColor: '#BE123C',
+  netColor: '#2563EB',
+  dataColor: '#0D9488',
+  authColor: '#7C3AED',
+  eventColor: '#D97706',
+  accentColor: '#2563EB',
+  hudBg: 'rgba(255, 255, 255, 0.92)',
+  hudBorder: '#D4D4DC',
+  hudText: '#3F3F46',
+};
+
+function swatchCheckColor(hex: string): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return '#FFFFFF';
+  const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
+  const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
+  const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.52 ? '#18181B' : '#FFFFFF';
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export default function TopoApp() {
   const [exampleId, setExampleId] = useState<string>(EXAMPLES[0].id);
   const [d2Text, setD2Text] = useState<string>(EXAMPLES[0].d2);
+  const [themes, setThemes] = useState<ThemeWithSwatches[]>([]);
+  const [presets, setPresets] = useState<ForcePreset[]>([]);
   const [themeId, setThemeId] = useState<ThemeId>('swiss');
   const [cardStyle, setCardStyle] = useState<NodeCardStyle>(0);
   const [routingMode, setRoutingMode] = useState<RoutingMode>(EXAMPLES[0].routing);
   const [presetId, setPresetId] = useState<PresetId>(EXAMPLES[0].preset);
-  const [forces, setForces] = useState<ForceParams>({ ...FORCE_PRESETS[EXAMPLES[0].preset].params });
+  const [forces, setForces] = useState<ForceParams>(DEFAULT_FORCES);
   const [showGrid, setShowGrid] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showLegend, setShowLegend] = useState(true);
   const [legendCollapsed, setLegendCollapsed] = useState(false);
   const [legendShowAll, setLegendShowAll] = useState(false);
   const [classOverrides, setClassOverrides] = useState<Record<string, string>>({});
+  const [palette, setPalette] = useState<ResolvedClassPalette>(EMPTY_PALETTE);
+  const [legendData, setLegendData] = useState<LegendData>(EMPTY_LEGEND);
+  const [stalePins, setStalePins] = useState<PinnedNodePosition[]>([]);
   const [openPicker, setOpenPicker] = useState<{ cls: string; top: number; left: number } | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [animateEdges, setAnimateEdges] = useState(true);
@@ -97,8 +139,7 @@ export default function TopoApp() {
   const [codeOpen, setCodeOpen] = useState(true);
   const [panelOpen, setPanelOpen] = useState(true);
   const [embedMode, setEmbedMode] = useState(false);
-  const [metaState, setMetaState] = useState<GraphMetadata>({ nodes: [], groups: [], edges: [], warnings: [] });
-  const [loadedSource, setLoadedSource] = useState<string>('');
+  const [metaState, setMetaState] = useState<GraphMetadata>(EMPTY_META);
   const [status, setStatus] = useState<string>('Loading…');
   const [warnings, setWarnings] = useState<string[]>([]);
   const [hudText, setHudText] = useState('0 nodes · 0 edges');
@@ -112,14 +153,11 @@ export default function TopoApp() {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const legendRef = useRef<HTMLElement | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
-  const engineRef = useRef<TopoEngineClient | null>(null);
-  const metaRef = useRef<GraphMetadata>({ nodes: [], groups: [], edges: [], warnings: [] });
-  const geomRef = useRef<FrameGeometry | null>(null);
-  const camRef = useRef<Camera>({ x: 0, y: 0, zoom: 1 });
-  const dragRef = useRef<DragState | null>(null);
-  const hoverNodeRef = useRef<number>(-1);
-  const hoverGroupRef = useRef<number>(-1);
-  const sizeRef = useRef<{ w: number; h: number }>({ w: 800, h: 560 });
+  const studioRef = useRef<TopoStudioClient | null>(null);
+  const blitterRef = useRef<CanvasBlitter | null>(null);
+  const metaRef = useRef<GraphMetadata>(EMPTY_META);
+  const sizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 800, h: 560, dpr: 1 });
+  const panStartRef = useRef<{ x: number; y: number } | null>(null);
   const userCameraMovedRef = useRef<boolean>(false);
   const autoFitFramesRef = useRef<number>(0);
   const dirtyRenderRef = useRef<boolean>(true);
@@ -127,62 +165,29 @@ export default function TopoApp() {
   const urlThemeRef = useRef<ThemeId | null>(null);
   const fixedElapsedRef = useRef<number | null>(null);
   const elapsedSecRef = useRef<number>(0);
+  const animateEdgesRef = useRef<boolean>(animateEdges);
+  animateEdgesRef.current = animateEdges;
+  const showLegendRef = useRef<boolean>(showLegend);
+  showLegendRef.current = showLegend;
   const legendCollapsedRef = useRef<boolean>(legendCollapsed);
   legendCollapsedRef.current = legendCollapsed;
-  const configRef = useRef<BebouDiagramConfig>({
-    theme: 'swiss',
-    routing: EXAMPLES[0].routing,
-    card: 0,
-    sketch: false,
-    grid: true,
-    labels: true,
-    legend: true,
-    animate: true,
-    preset: EXAMPLES[0].preset,
-    forces: { ...FORCE_PRESETS[EXAMPLES[0].preset].params },
-    classOverrides: {},
-  });
-  const appliedTagsRef = useRef<ParsedBebouConfig>(emptyParsedBebouConfig());
+  const sketchModeRef = useRef<boolean>(sketchMode);
+  sketchModeRef.current = sketchMode;
+  const editTimerRef = useRef<number | null>(null);
+  const pendingEditRef = useRef<string | null>(null);
 
-  const activeTheme = THEMES[themeId];
-  const classPalette = useMemo(
-    () => buildClassPalette(metaState, activeTheme, classOverrides),
-    [metaState, activeTheme, classOverrides]
+  const activeThemeEntry = useMemo(
+    () => themes.find((t) => t.id === themeId) ?? themes[0] ?? null,
+    [themes, themeId]
   );
-  const legendData = useMemo(
-    () => computeLegendData(metaState, activeTheme, classOverrides),
-    [metaState, activeTheme, classOverrides]
-  );
-
-  // Mirror React render options into a ref read every animation frame at 120 FPS
-  const renderOptsRef = useRef({
-    themeId,
-    cardStyle,
-    showGrid,
-    showLabels,
-    showLegend,
-    animateEdges,
-    sketchMode,
-    classOverrides,
-    classColors: classPalette.colorByKey,
-  });
-  renderOptsRef.current = {
-    themeId,
-    cardStyle,
-    showGrid,
-    showLabels,
-    showLegend,
-    animateEdges,
-    sketchMode,
-    classOverrides,
-    classColors: classPalette.colorByKey,
-  };
+  const activeTheme: DiagramTheme = activeThemeEntry ?? FALLBACK_THEME;
+  const themeSwatches = activeThemeEntry?.swatches ?? [];
 
   const markDirty = useCallback(() => {
     dirtyRenderRef.current = true;
   }, []);
 
-  // Collapse side drawers automatically on narrow viewports (both on mount and resize)
+  // Collapse side drawers automatically on narrow viewports and honor reduced-motion preference
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const mq = window.matchMedia('(max-width: 900px)');
@@ -205,8 +210,8 @@ export default function TopoApp() {
     mq.addEventListener('change', onChange);
     mqPhone.addEventListener('change', onPhoneChange);
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      configRef.current = { ...configRef.current, animate: false };
       setAnimateEdges(false);
+      animateEdgesRef.current = false;
     }
     return () => {
       mq.removeEventListener('change', onChange);
@@ -214,227 +219,133 @@ export default function TopoApp() {
     };
   }, []);
 
-  const syncSizesToEngine = useCallback(
-    (engine: TopoEngineClient, meta: GraphMetadata, style: NodeCardStyle, sketch: boolean) => {
-      const ctx = canvasRef.current?.getContext('2d') ?? null;
-      syncNodeSizesToEngine(engine, meta, style, sketch, ctx);
-      syncLabelSizesToEngine(engine, meta, sketch, ctx);
+  const renderFrameNow = useCallback((sec?: number) => {
+    const studio = studioRef.current;
+    const blitter = blitterRef.current;
+    if (!studio || !blitter) return;
+    const t = sec !== undefined ? sec : (fixedElapsedRef.current ?? elapsedSecRef.current);
+    studio.renderFrame(t);
+    const fb = studio.framebuffer();
+    blitter.blit(studio.memory, fb.ptr, fb.len, fb.width, fb.height);
+    dirtyRenderRef.current = false;
+  }, []);
+
+  const getFitPads = useCallback(
+    (padding?: number): [number, number, number] => {
+      const { h } = sizeRef.current;
+      const legendExpanded = !legendCollapsedRef.current;
+      const showLeg = showLegendRef.current;
+      const measuredLegendH =
+        showLeg && legendExpanded && legendRef.current
+          ? legendRef.current.offsetHeight + 18
+          : showLeg && legendExpanded
+            ? 74
+            : 28;
+      const padTop =
+        padding !== undefined
+          ? showLeg && legendExpanded
+            ? Math.max(padding, Math.min(measuredLegendH, h * 0.34))
+            : padding
+          : Math.max(28, Math.min(measuredLegendH, h * 0.34));
+      const padBottom = padding !== undefined ? padding : embedModeRef.current ? 28 : 56;
+      const padSide = padding !== undefined ? padding : 36;
+      return [padTop, padBottom, padSide];
     },
     []
   );
 
-  const renderCanvasNow = useCallback(
-    (sec?: number) => {
-      const engine = engineRef.current;
-      const canvas = canvasRef.current;
-      if (!engine || !canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      const geom = engine.snapshot();
-      geomRef.current = geom;
-      const t = sec !== undefined ? sec : (fixedElapsedRef.current ?? elapsedSecRef.current);
-      renderDiagram(ctx, sizeRef.current.w, sizeRef.current.h, camRef.current, metaRef.current, geom, {
-        ...renderOptsRef.current,
-        hoverNode: hoverNodeRef.current,
-        hoverGroup: hoverGroupRef.current,
-        elapsedSec: t,
-        onAssetLoad: markDirty,
-      });
-      dirtyRenderRef.current = false;
+  const fitView = useCallback(
+    (padding?: number) => {
+      const studio = studioRef.current;
+      if (!studio) return;
+      const [padTop, padBottom, padSide] = getFitPads(padding);
+      studio.fitView(padTop, padBottom, padSide);
+      const cam = studio.getCamera();
+      userCameraMovedRef.current = false;
+      dirtyRenderRef.current = true;
+      setZoomPct(Math.round(cam.zoom * 100));
     },
-    [markDirty]
+    [getFitPads]
   );
 
-  const fitView = useCallback((padding?: number) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const bounds = engine.bounds();
-    const { w, h } = sizeRef.current;
-    const legendExpanded = !legendCollapsedRef.current;
-    const showLeg = renderOptsRef.current.showLegend;
-    const measuredLegendH =
-      showLeg && legendExpanded && legendRef.current
-        ? legendRef.current.offsetHeight + 18
-        : showLeg && legendExpanded
-          ? 74
-          : 28;
-    const padTop =
-      padding !== undefined
-        ? showLeg && legendExpanded
-          ? Math.max(padding, Math.min(measuredLegendH, h * 0.34))
-          : padding
-        : Math.max(28, Math.min(measuredLegendH, h * 0.34));
-    const padBottom = padding !== undefined ? padding : embedModeRef.current ? 28 : 56;
-    const padSide = padding !== undefined ? padding : 36;
-    const cam = computeFitCamera(bounds, w, h, { padTop, padBottom, padSide });
-    camRef.current = cam;
-    userCameraMovedRef.current = false;
-    dirtyRenderRef.current = true;
-    setZoomPct(Math.round(cam.zoom * 100));
+  const syncPaletteAndLegendFromWasm = useCallback((studio: TopoStudioClient) => {
+    const res = studio.paletteAndLegend();
+    setPalette(res.palette);
+    setLegendData(res.legend);
   }, []);
 
-  const countPinned = useCallback((geom: FrameGeometry) => {
-    const pinned = collectPinnedPositions(metaRef.current, geom);
-    setPinnedCount(pinned.length);
-    setPinnedIds(new Set(pinned.map((p) => p.id)));
-  }, []);
-
-  const syncPinnedTagsToSource = useCallback((geom: FrameGeometry) => {
-    const meta = metaRef.current;
-    const syntax = meta.syntax === 'mermaid' ? 'mermaid' : 'd2';
-    const pinned = collectPinnedPositions(meta, geom);
+  const syncConfigTagsFromWasm = useCallback((studio: TopoStudioClient) => {
     const prev = d2TextRef.current;
-    const next = syncLiveBebouPosTags(
-      prev,
-      pinned,
-      meta.nodes.map((n) => n.id),
-      syntax
-    );
-    if (next !== prev) {
-      d2TextRef.current = next;
-      setD2Text(next);
-      setLoadedSource(next);
-    }
-  }, []);
-
-  const syncConfigTagsToSource = useCallback((nextConfig: BebouDiagramConfig) => {
-    configRef.current = nextConfig;
-    appliedTagsRef.current = parsedConfigFromLive(nextConfig);
-    const prev = d2TextRef.current;
-    const syntax = detectDiagramSyntax(prev);
-    const next = syncBebouConfigTags(prev, nextConfig, syntax);
+    const next = studio.syncConfigTags(prev);
     if (next !== prev) {
       d2TextRef.current = next;
       setD2Text(next);
     }
   }, []);
 
-  const applyResolvedConfigToState = useCallback((prevCfg: BebouDiagramConfig, nextCfg: BebouDiagramConfig) => {
-    if (nextCfg.theme !== prevCfg.theme) setThemeId(nextCfg.theme);
-    if (nextCfg.routing !== prevCfg.routing) setRoutingMode(nextCfg.routing);
-    if (nextCfg.card !== prevCfg.card) setCardStyle(nextCfg.card);
-    if (nextCfg.sketch !== prevCfg.sketch) setSketchMode(nextCfg.sketch);
-    if (nextCfg.grid !== prevCfg.grid) setShowGrid(nextCfg.grid);
-    if (nextCfg.labels !== prevCfg.labels) setShowLabels(nextCfg.labels);
-    if (nextCfg.legend !== prevCfg.legend) setShowLegend(nextCfg.legend);
-    if (nextCfg.animate !== prevCfg.animate) setAnimateEdges(nextCfg.animate);
-    if (nextCfg.preset !== prevCfg.preset) setPresetId(nextCfg.preset);
-    const forcesChanged =
-      nextCfg.forces.flowAxis !== prevCfg.forces.flowAxis ||
-      nextCfg.forces.repulsion !== prevCfg.forces.repulsion ||
-      nextCfg.forces.springLen !== prevCfg.forces.springLen ||
-      nextCfg.forces.groupCohesion !== prevCfg.forces.groupCohesion ||
-      nextCfg.forces.zoneGap !== prevCfg.forces.zoneGap ||
-      nextCfg.forces.flowBias !== prevCfg.forces.flowBias ||
-      nextCfg.forces.edgeRepulsion !== prevCfg.forces.edgeRepulsion;
-    if (forcesChanged) setForces({ ...nextCfg.forces });
-    const prevOverrideKeys = Object.keys(prevCfg.classOverrides);
-    const nextOverrideKeys = Object.keys(nextCfg.classOverrides);
-    const overridesChanged =
-      prevOverrideKeys.length !== nextOverrideKeys.length ||
-      nextOverrideKeys.some((k) => prevCfg.classOverrides[k] !== nextCfg.classOverrides[k]);
-    if (overridesChanged) setClassOverrides({ ...nextCfg.classOverrides });
+  const syncPosTagsFromWasm = useCallback((studio: TopoStudioClient) => {
+    const prev = d2TextRef.current;
+    const next = studio.syncPosTags(prev);
+    if (next !== prev) {
+      d2TextRef.current = next;
+      setD2Text(next);
+      setStalePins(studio.findStalePins(next));
+    }
   }, []);
 
   const loadSource = useCallback(
-    (
-      source: string,
-      preservePositions: boolean,
-      preset?: PresetId,
-      routing?: RoutingMode,
-      opts?: { themeOverride?: ThemeId; settleTicks?: number; resetToDefaults?: boolean }
-    ): GraphMetadata | null => {
-      const engine = engineRef.current;
-      if (!engine) return null;
-
-      const syntax = detectDiagramSyntax(source);
-      const parsedTags = parseBebouConfig(source, syntax);
-      const prevCfg = configRef.current;
-      const fallbackTheme =
-        opts?.themeOverride ?? (!preservePositions ? urlThemeRef.current ?? undefined : undefined);
-      const seedCfg = opts?.resetToDefaults ? DEFAULT_BEBOU_CONFIG : prevCfg;
-      const seedPreset = preset ?? seedCfg.preset;
-      const baseCfg: BebouDiagramConfig = !preservePositions
-        ? {
-            ...seedCfg,
-            theme: fallbackTheme ?? seedCfg.theme,
-            preset: seedPreset,
-            routing: routing ?? seedCfg.routing,
-            forces:
-              preset !== undefined || opts?.resetToDefaults
-                ? { ...FORCE_PRESETS[seedPreset].params }
-                : { ...prevCfg.forces },
-            classOverrides: {},
-          }
-        : prevCfg;
-      const prevApplied = !preservePositions ? emptyParsedBebouConfig() : appliedTagsRef.current;
-      const resolved = resolveConfigFromTags(baseCfg, prevApplied, parsedTags);
-      const nextCfg = resolved.config;
-
-      configRef.current = nextCfg;
-      appliedTagsRef.current = parsedTags;
-      applyResolvedConfigToState(prevCfg, nextCfg);
-      renderOptsRef.current = {
-        ...renderOptsRef.current,
-        themeId: nextCfg.theme,
-        cardStyle: nextCfg.card,
-        showGrid: nextCfg.grid,
-        showLabels: nextCfg.labels,
-        showLegend: nextCfg.legend,
-        animateEdges: nextCfg.animate,
-        sketchMode: nextCfg.sketch,
-        classOverrides: nextCfg.classOverrides,
-      };
-
-      // Configure engine forces, routing, and card style BEFORE loadD2 so prewarm runs once cleanly
-      engine.applyLayoutConfig(nextCfg.forces, nextCfg.routing, nextCfg.card);
-      const effectivePreserve = preservePositions && !resolved.reseedRecommended;
-      const meta = engine.loadD2(source, effectivePreserve);
-      metaRef.current = meta;
-      renderOptsRef.current.classColors = buildClassPalette(
-        meta,
-        THEMES[nextCfg.theme],
-        nextCfg.classOverrides
-      ).colorByKey;
-      setMetaState(meta);
-      setLoadedSource(source);
-      syncSizesToEngine(engine, meta, nextCfg.card, nextCfg.sketch);
-      if (opts?.settleTicks !== undefined && opts.settleTicks > 0) {
-        settleEngineLayout(engine, opts.settleTicks);
-      }
-      const snap = engine.snapshot();
-      geomRef.current = snap;
-      countPinned(snap);
-      setWarnings(meta.warnings);
+    (source: string, opts?: LoadOptions): GraphMetadata | null => {
+      const studio = studioRef.current;
+      if (!studio) return null;
+      const resp = studio.loadSource(source, {
+        ...opts,
+        themeOverride:
+          opts?.themeOverride ?? (!opts?.preservePositions ? urlThemeRef.current ?? undefined : undefined),
+      });
+      metaRef.current = resp.metadata;
+      setMetaState(resp.metadata);
+      setPalette(resp.palette);
+      setLegendData(resp.legend);
+      setStalePins(resp.stalePins);
+      setPinnedCount(resp.pinnedCount);
+      setPinnedIds(new Set(resp.pinnedIds));
+      setWarnings(resp.warnings);
       setStatus(
-        meta.warnings.length
-          ? `${meta.warnings.length} warning${meta.warnings.length > 1 ? 's' : ''}`
+        resp.warnings.length
+          ? `${resp.warnings.length} warning${resp.warnings.length > 1 ? 's' : ''}`
           : ''
       );
-      setHudText(`${meta.nodes.length} nodes · ${meta.groups.length} groups · ${meta.edges.length} edges`);
+      setHudText(
+        `${resp.metadata.nodes.length} nodes · ${resp.metadata.groups.length} groups · ${resp.metadata.edges.length} edges`
+      );
+
+      setThemeId(resp.config.theme);
+      setRoutingMode(resp.config.routing);
+      setCardStyle(resp.config.card);
+      setSketchMode(resp.config.sketch);
+      setShowGrid(resp.config.grid);
+      setShowLabels(resp.config.labels);
+      setShowLegend(resp.config.legend);
+      setAnimateEdges(resp.config.animate);
+      setPresetId(resp.config.preset);
+      setForces({ ...resp.config.forces });
+      setClassOverrides({ ...resp.config.classOverrides });
+
+      showLegendRef.current = resp.config.legend;
+      animateEdgesRef.current = resp.config.animate;
+      sketchModeRef.current = resp.config.sketch;
+
       dirtyRenderRef.current = true;
-      if (!effectivePreserve) {
+      if (!opts?.preservePositions) {
         userCameraMovedRef.current = false;
         fitView();
       }
-      return meta;
+      return resp.metadata;
     },
-    [applyResolvedConfigToState, countPinned, fitView, syncSizesToEngine]
+    [fitView]
   );
 
-  useEffect(() => {
-    dirtyRenderRef.current = true;
-  }, [themeId, cardStyle, showGrid, showLabels, showLegend, legendCollapsed, animateEdges, sketchMode, classOverrides]);
-
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    syncSizesToEngine(engine, metaRef.current, cardStyle, sketchMode);
-    geomRef.current = engine.snapshot();
-    dirtyRenderRef.current = true;
-  }, [sketchMode, cardStyle, syncSizesToEngine]);
-
-  // Initialize WASM engine, URL deep-linking, embed mode, window.__diagrams controller, & 120 FPS loop
+  // Initialize WASM studio, font loading, WebGL2/Canvas2D blitter, URL deep-linking, & window.__diagrams
   useEffect(() => {
     let cancelled = false;
     let rafId = 0;
@@ -451,69 +362,90 @@ export default function TopoApp() {
       urlThemeRef.current = urlParams.theme;
     }
 
+    const canvas = canvasRef.current;
+    if (canvas) {
+      blitterRef.current = new CanvasBlitter(canvas, {
+        onContextLost: () => {
+          dirtyRenderRef.current = true;
+        },
+        onContextRestored: () => {
+          renderFrameNow();
+        },
+      });
+    }
+
     const resize = () => {
-      const canvas = canvasRef.current;
       const stage = stageRef.current;
-      if (!canvas || !stage) return;
+      if (!stage) return;
       const rect = stage.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(embedModeRef.current ? 100 : 260, rect.width);
       const h = Math.max(embedModeRef.current ? 100 : 300, rect.height);
       const prev = sizeRef.current;
-      const sizeChanged = Math.abs(prev.w - w) > 0.5 || Math.abs(prev.h - h) > 0.5;
-      sizeRef.current = { w, h };
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-      const ctx = canvas.getContext('2d');
-      ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
-      dirtyRenderRef.current = true;
-      if (sizeChanged && !userCameraMovedRef.current && engineRef.current) {
-        fitView();
+      const sizeChanged =
+        Math.abs(prev.w - w) > 0.5 ||
+        Math.abs(prev.h - h) > 0.5 ||
+        Math.abs(prev.dpr - dpr) > 0.01;
+      sizeRef.current = { w, h, dpr };
+      const studio = studioRef.current;
+      if (studio) {
+        studio.setViewport(w, h, dpr);
+        if (sizeChanged && !userCameraMovedRef.current) {
+          fitView();
+        }
       }
+      dirtyRenderRef.current = true;
     };
 
     resize();
     const ro = new ResizeObserver(resize);
     if (stageRef.current) ro.observe(stageRef.current);
 
-    TopoEngineClient.create()
-      .then(async (engine) => {
+    TopoStudioClient.create()
+      .then((studio) => {
         if (cancelled) {
-          engine.dispose();
+          studio.dispose();
           return;
         }
-        engineRef.current = engine;
+        studioRef.current = studio;
+
+        const catalog = studio.themesAndPresets();
+        setThemes(catalog.themes);
+        setPresets(catalog.presets);
+
+        studio.setViewport(sizeRef.current.w, sizeRef.current.h, sizeRef.current.dpr);
+
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          studio.setRenderOptions({ animateEdges: false });
+        }
 
         if (urlParams.source !== null) {
           const matched = EXAMPLES.find((e) => e.d2 === urlParams.source);
           setExampleId(matched ? matched.id : '');
           d2TextRef.current = urlParams.source;
           setD2Text(urlParams.source);
-          const meta = loadSource(urlParams.source, false, undefined, undefined, {
+          loadSource(urlParams.source, {
+            preservePositions: false,
             themeOverride: urlParams.theme ?? undefined,
           });
-          if (meta) {
-            await preloadIcons(meta, THEMES[configRef.current.theme], renderOptsRef.current.classColors);
-          }
         } else {
           const initial = EXAMPLES[0];
-          const meta = loadSource(initial.d2, false, initial.preset, initial.routing, {
+          loadSource(initial.d2, {
+            preservePositions: false,
+            preset: initial.preset,
+            routing: initial.routing,
             themeOverride: urlParams.theme ?? undefined,
           });
-          if (meta) {
-            await preloadIcons(meta, THEMES[configRef.current.theme], renderOptsRef.current.classColors);
-          }
         }
 
-        if (cancelled) {
-          engine.dispose();
-          return;
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          setAnimateEdges(false);
+          animateEdgesRef.current = false;
         }
 
-        // Wait one frame after embed layout settles, then re-fit and paint synchronously
         resize();
         fitView();
-        renderCanvasNow(0);
+        renderFrameNow(0);
 
         window.__diagrams = {
           ready: true,
@@ -527,89 +459,84 @@ export default function TopoApp() {
             setExampleId(matched ? matched.id : '');
             d2TextRef.current = source;
             setD2Text(source);
-            const meta = loadSource(source, Boolean(opts?.preservePositions), undefined, undefined, {
-              themeOverride: urlThemeRef.current ?? undefined,
+            const meta = loadSource(source, {
+              preservePositions: Boolean(opts?.preservePositions),
               settleTicks: opts?.settleTicks ?? 240,
+              themeOverride: urlThemeRef.current ?? undefined,
               resetToDefaults: !opts?.preservePositions,
             });
-            const resolvedMeta = meta ?? metaRef.current;
-            await preloadIcons(
-              resolvedMeta,
-              THEMES[configRef.current.theme],
-              renderOptsRef.current.classColors
-            );
             resize();
             fitView();
-            renderCanvasNow();
-            return resolvedMeta;
+            renderFrameNow();
+            return meta ?? metaRef.current;
           },
           setCamera: (cam: Partial<Camera>) => {
-            camRef.current = { ...camRef.current, ...cam };
+            const st = studioRef.current;
+            if (!st) return;
+            const cur = st.getCamera();
+            const next = {
+              x: cam.x ?? cur.x,
+              y: cam.y ?? cur.y,
+              zoom: cam.zoom ?? cur.zoom,
+            };
+            st.setCamera(next.x, next.y, next.zoom);
             userCameraMovedRef.current = true;
             autoFitFramesRef.current = 0;
-            setZoomPct(Math.round(camRef.current.zoom * 100));
-            renderCanvasNow();
+            setZoomPct(Math.round(st.getCamera().zoom * 100));
+            renderFrameNow();
           },
           fitView: (padding?: number) => {
             fitView(padding);
-            renderCanvasNow();
+            renderFrameNow();
           },
-          getCamera: () => ({ ...camRef.current }),
-          getBounds: () => (engineRef.current ? engineRef.current.bounds() : null),
+          getCamera: () => {
+            const st = studioRef.current;
+            return st ? st.getCamera() : { x: 0, y: 0, zoom: 1 };
+          },
+          getBounds: () => {
+            const st = studioRef.current;
+            return st ? st.getBounds() : null;
+          },
           setElapsed: (sec: number | null) => {
             if (typeof sec === 'number' && Number.isFinite(sec)) {
               fixedElapsedRef.current = sec;
-              renderCanvasNow(sec);
+              renderFrameNow(sec);
             } else {
               fixedElapsedRef.current = null;
               dirtyRenderRef.current = true;
             }
           },
           renderFrame: (sec?: number) => {
-            renderCanvasNow(sec);
+            renderFrameNow(sec);
           },
           exportSVG: () => {
-            const eng = engineRef.current;
-            if (!eng) return '';
-            const geom = eng.snapshot();
-            geomRef.current = geom;
-            return buildSvgString(metaRef.current, geom, eng.bounds(), {
-              ...renderOptsRef.current,
-              hoverNode: -1,
-              hoverGroup: -1,
-              elapsedSec: 0,
-            });
+            const st = studioRef.current;
+            return st ? st.exportSvg() : '';
           },
-          exportPNGDataUrl: (opts?: RenderDataUrlOptions) => {
-            const eng = engineRef.current;
-            if (!eng) return '';
-            const geom = eng.snapshot();
-            geomRef.current = geom;
-            return renderDiagramToDataUrl(
-              metaRef.current,
-              geom,
-              eng.bounds(),
-              {
-                ...renderOptsRef.current,
-                hoverNode: -1,
-                hoverGroup: -1,
-                elapsedSec: opts?.elapsedSec ?? 0,
-              },
-              opts
-            );
+          exportPNGDataUrl: (opts?: ExportPngOptions) => {
+            const st = studioRef.current;
+            return st ? st.exportPngDataUrl(opts) : '';
           },
-          getState: () => ({
-            theme: configRef.current.theme,
-            routing: configRef.current.routing,
-            cardStyle: configRef.current.card,
-            sketchMode: configRef.current.sketch,
-            showGrid: configRef.current.grid,
-            showEdgeLabels: configRef.current.labels,
-            showLegend: configRef.current.legend,
-            animateEdges: configRef.current.animate,
-            nodeCount: metaRef.current.nodes.length,
-            edgeCount: metaRef.current.edges.length,
-          }),
+          getState: () => {
+            const st = studioRef.current;
+            return st
+              ? st.getState()
+              : {
+                  theme: 'swiss',
+                  routing: 0,
+                  cardStyle: 0,
+                  sketchMode: false,
+                  showGrid: true,
+                  showEdgeLabels: true,
+                  showLegend: true,
+                  animateEdges: true,
+                  nodeCount: 0,
+                  edgeCount: 0,
+                  groupCount: 0,
+                  pinnedCount: 0,
+                  pinnedIds: [],
+                };
+          },
         };
 
         let lastTs = 0;
@@ -631,16 +558,15 @@ export default function TopoApp() {
             steps++;
           }
 
-          const changed = steps > 0 ? engine.tick(steps) : false;
+          const changed = steps > 0 ? studio.tick(steps) : false;
           if (changed && !userCameraMovedRef.current && autoFitFramesRef.current > 0) {
             autoFitFramesRef.current -= 1;
             fitView();
           }
 
-          const opts = renderOptsRef.current;
           const isFrozen = fixedElapsedRef.current !== null;
-          if (changed || (!isFrozen && opts.animateEdges) || dirtyRenderRef.current) {
-            renderCanvasNow(isFrozen ? fixedElapsedRef.current! : elapsedSecRef.current);
+          if (changed || (!isFrozen && animateEdgesRef.current) || dirtyRenderRef.current) {
+            renderFrameNow(isFrozen ? fixedElapsedRef.current! : elapsedSecRef.current);
           }
 
           rafId = requestAnimationFrame(loop);
@@ -648,7 +574,7 @@ export default function TopoApp() {
         rafId = requestAnimationFrame(loop);
       })
       .catch(() => {
-        if (!cancelled) setStatus('Engine failed to load');
+        if (!cancelled) setStatus('Failed to load');
       });
 
     return () => {
@@ -661,15 +587,14 @@ export default function TopoApp() {
       }
       pendingEditRef.current = null;
       ro.disconnect();
-      engineRef.current?.dispose();
-      engineRef.current = null;
+      blitterRef.current?.dispose();
+      blitterRef.current = null;
+      studioRef.current?.dispose();
+      studioRef.current = null;
     };
-  }, [fitView, loadSource, renderCanvasNow]);
+  }, [fitView, loadSource, renderFrameNow]);
 
   // Debounced live parsing when editing source text
-  const editTimerRef = useRef<number | null>(null);
-  const pendingEditRef = useRef<string | null>(null);
-
   const flushPendingEdit = useCallback(() => {
     if (editTimerRef.current) {
       window.clearTimeout(editTimerRef.current);
@@ -678,7 +603,7 @@ export default function TopoApp() {
     const pending = pendingEditRef.current;
     if (pending !== null) {
       pendingEditRef.current = null;
-      loadSource(pending, true);
+      loadSource(pending, { preservePositions: true });
     }
   }, [loadSource]);
 
@@ -693,11 +618,11 @@ export default function TopoApp() {
       editTimerRef.current = null;
       const src = pendingEditRef.current;
       pendingEditRef.current = null;
-      if (src !== null) loadSource(src, true);
+      if (src !== null) loadSource(src, { preservePositions: true });
     }, 180);
   };
 
-  // Actions
+  // Studio actions
   const selectExample = (id: string) => {
     const ex = EXAMPLES.find((e) => e.id === id);
     if (!ex) return;
@@ -711,91 +636,81 @@ export default function TopoApp() {
     d2TextRef.current = ex.d2;
     setD2Text(ex.d2);
     setLegendShowAll(false);
-    if (engineRef.current) {
-      loadSource(ex.d2, false, ex.preset, ex.routing);
-    } else {
-      const nextForces = { ...FORCE_PRESETS[ex.preset].params };
-      configRef.current = {
-        ...configRef.current,
+    if (studioRef.current) {
+      loadSource(ex.d2, {
+        preservePositions: false,
         preset: ex.preset,
         routing: ex.routing,
-        forces: nextForces,
-        classOverrides: {},
-      };
-      appliedTagsRef.current = emptyParsedBebouConfig();
-      setPresetId(ex.preset);
-      setRoutingMode(ex.routing);
-      setForces(nextForces);
-      setClassOverrides({});
+      });
     }
   };
 
-  const changeTheme = (id: ThemeId) => {
+  const applyRenderOption = <K extends keyof Parameters<TopoStudioClient['setRenderOptions']>[0]>(
+    key: K,
+    value: NonNullable<Parameters<TopoStudioClient['setRenderOptions']>[0][K]>
+  ) => {
     flushPendingEdit();
+    const studio = studioRef.current;
+    if (!studio) return;
+    studio.setRenderOptions({ [key]: value });
+    syncConfigTagsFromWasm(studio);
+    if (key === 'themeId' || key === 'classOverrides') {
+      syncPaletteAndLegendFromWasm(studio);
+    }
+    markDirty();
+  };
+
+  const changeTheme = (id: ThemeId) => {
     urlThemeRef.current = null;
     setThemeId(id);
-    syncConfigTagsToSource({ ...configRef.current, theme: id });
-    dirtyRenderRef.current = true;
+    applyRenderOption('themeId', id);
   };
 
   const changeSketchMode = (next: boolean) => {
-    flushPendingEdit();
     setSketchMode(next);
-    syncConfigTagsToSource({ ...configRef.current, sketch: next });
-    dirtyRenderRef.current = true;
+    sketchModeRef.current = next;
+    applyRenderOption('sketchMode', next);
   };
 
   const changeShowGrid = (next: boolean) => {
-    flushPendingEdit();
     setShowGrid(next);
-    syncConfigTagsToSource({ ...configRef.current, grid: next });
-    dirtyRenderRef.current = true;
+    applyRenderOption('showGrid', next);
   };
 
   const changeShowLabels = (next: boolean) => {
-    flushPendingEdit();
     setShowLabels(next);
-    syncConfigTagsToSource({ ...configRef.current, labels: next });
-    dirtyRenderRef.current = true;
+    applyRenderOption('showLabels', next);
   };
 
   const changeShowLegend = (next: boolean) => {
-    flushPendingEdit();
     setShowLegend(next);
-    syncConfigTagsToSource({ ...configRef.current, legend: next });
-    dirtyRenderRef.current = true;
+    showLegendRef.current = next;
+    applyRenderOption('showLegend', next);
   };
 
   const changeAnimateEdges = (next: boolean) => {
-    flushPendingEdit();
     setAnimateEdges(next);
-    syncConfigTagsToSource({ ...configRef.current, animate: next });
-    dirtyRenderRef.current = true;
+    animateEdgesRef.current = next;
+    applyRenderOption('animateEdges', next);
   };
 
   const setClassColor = (clsKey: string, color: string) => {
-    flushPendingEdit();
-    const nextOverrides = { ...configRef.current.classOverrides, [clsKey]: color };
+    const nextOverrides = { ...classOverrides, [clsKey]: color };
     setClassOverrides(nextOverrides);
-    syncConfigTagsToSource({ ...configRef.current, classOverrides: nextOverrides });
-    dirtyRenderRef.current = true;
+    applyRenderOption('classOverrides', nextOverrides);
   };
 
   const resetClassColor = (clsKey: string) => {
-    flushPendingEdit();
-    if (!(clsKey in configRef.current.classOverrides)) return;
-    const nextOverrides = { ...configRef.current.classOverrides };
+    if (!(clsKey in classOverrides)) return;
+    const nextOverrides = { ...classOverrides };
     delete nextOverrides[clsKey];
     setClassOverrides(nextOverrides);
-    syncConfigTagsToSource({ ...configRef.current, classOverrides: nextOverrides });
-    dirtyRenderRef.current = true;
+    applyRenderOption('classOverrides', nextOverrides);
   };
 
   const resetAllClassColors = () => {
-    flushPendingEdit();
     setClassOverrides({});
-    syncConfigTagsToSource({ ...configRef.current, classOverrides: {} });
-    dirtyRenderRef.current = true;
+    applyRenderOption('classOverrides', {});
   };
 
   const toggleSwatchPicker = (clsKey: string, anchorEl: HTMLElement) => {
@@ -839,22 +754,18 @@ export default function TopoApp() {
 
   const selectPreset = (id: PresetId) => {
     flushPendingEdit();
-    const pr = FORCE_PRESETS[id];
-    const nextForces = { ...pr.params };
-    const nextConfig: BebouDiagramConfig = {
-      ...configRef.current,
-      preset: id,
-      forces: nextForces,
-    };
-    setPresetId(id);
-    setForces(nextForces);
-    syncConfigTagsToSource(nextConfig);
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.setPreset(id);
-    engine.setRoutingMode(nextConfig.routing);
-    geomRef.current = engine.snapshot();
-    countPinned(geomRef.current);
+    const pr = presets.find((p) => p.id === id);
+    if (pr) {
+      setPresetId(id);
+      setForces({ ...pr.params });
+    }
+    const studio = studioRef.current;
+    if (!studio) return;
+    studio.setPreset(id);
+    syncConfigTagsFromWasm(studio);
+    const st = studio.getState();
+    setPinnedCount(st.pinnedCount);
+    setPinnedIds(new Set(st.pinnedIds));
     userCameraMovedRef.current = false;
     autoFitFramesRef.current = 0;
     fitView();
@@ -862,7 +773,7 @@ export default function TopoApp() {
 
   const updateForce = <K extends keyof ForceParams>(key: K, value: ForceParams[K]) => {
     flushPendingEdit();
-    const next: ForceParams = { ...configRef.current.forces, [key]: value };
+    const next: ForceParams = { ...forces, [key]: value };
     if (key === 'flowBias' && (value as number) > 0 && next.flowAxis === 0) {
       next.flowAxis = 1;
     }
@@ -870,65 +781,53 @@ export default function TopoApp() {
       next.flowBias = 0.36;
     }
     setForces(next);
-    syncConfigTagsToSource({ ...configRef.current, forces: next });
-    const engine = engineRef.current;
-    if (engine) {
-      engine.setForces(next);
+    const studio = studioRef.current;
+    if (studio) {
+      studio.setForces(next);
+      syncConfigTagsFromWasm(studio);
       if (key === 'flowAxis') {
-        geomRef.current = engine.snapshot();
         userCameraMovedRef.current = false;
         autoFitFramesRef.current = 0;
         fitView();
       }
     }
-    dirtyRenderRef.current = true;
+    markDirty();
   };
 
   const changeRouting = (mode: RoutingMode) => {
     flushPendingEdit();
     setRoutingMode(mode);
-    syncConfigTagsToSource({ ...configRef.current, routing: mode });
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.setRoutingMode(mode);
-    geomRef.current = engine.snapshot();
-    dirtyRenderRef.current = true;
+    const studio = studioRef.current;
+    if (!studio) return;
+    studio.setRoutingMode(mode);
+    syncConfigTagsFromWasm(studio);
+    markDirty();
   };
 
   const changeCardStyle = (style: NodeCardStyle) => {
     flushPendingEdit();
     setCardStyle(style);
-    syncConfigTagsToSource({ ...configRef.current, card: style });
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.setCardStyle(style);
-    syncNodeSizesToEngine(
-      engine,
-      metaRef.current,
-      style,
-      configRef.current.sketch,
-      canvasRef.current?.getContext('2d') ?? null
-    );
-    geomRef.current = engine.snapshot();
-    dirtyRenderRef.current = true;
+    const studio = studioRef.current;
+    if (!studio) return;
+    studio.setCardStyle(style);
+    syncConfigTagsFromWasm(studio);
+    markDirty();
   };
 
   const handleScramble = () => {
-    const engine = engineRef.current;
-    if (!engine) return;
+    const studio = studioRef.current;
+    if (!studio) return;
     flushPendingEdit();
-    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : 'd2';
-    engine.unpinAll();
-    engine.scramble((Date.now() & 0xffffffff) >>> 0);
-    geomRef.current = engine.snapshot();
+    studio.unpinAll();
+    studio.scramble((Date.now() & 0xffffffff) >>> 0);
     setPinnedCount(0);
     setPinnedIds(new Set());
     const prev = d2TextRef.current;
-    const next = stripBebouPosTags(prev, syntax);
+    const next = studio.stripPosTags(prev);
     if (next !== prev) {
       d2TextRef.current = next;
       setD2Text(next);
-      setLoadedSource(next);
+      setStalePins(studio.findStalePins(next));
     }
     userCameraMovedRef.current = false;
     autoFitFramesRef.current = 45;
@@ -936,280 +835,157 @@ export default function TopoApp() {
   };
 
   const handleUnpinAll = () => {
-    const engine = engineRef.current;
-    if (!engine) return;
+    const studio = studioRef.current;
+    if (!studio) return;
     flushPendingEdit();
-    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : 'd2';
-    engine.unpinAll();
-    geomRef.current = engine.snapshot();
+    studio.unpinAll();
     setPinnedCount(0);
     setPinnedIds(new Set());
     const prev = d2TextRef.current;
-    const next = stripBebouPosTags(prev, syntax);
+    const next = studio.stripPosTags(prev);
     if (next !== prev) {
       d2TextRef.current = next;
       setD2Text(next);
-      setLoadedSource(next);
+      setStalePins(studio.findStalePins(next));
     }
-    dirtyRenderRef.current = true;
+    markDirty();
   };
 
   const handleRebindStalePin = (staleId: string, targetId: string) => {
+    const studio = studioRef.current;
+    if (!studio) return;
     flushPendingEdit();
     const current = d2TextRef.current;
-    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(current);
-    const nextSource = rebindBebouPosTag(current, staleId, targetId, syntax);
+    const nextSource = studio.rebindStalePin(current, staleId, targetId);
     if (nextSource === current) return;
     const matched = EXAMPLES.find((e) => e.d2 === nextSource);
     setExampleId(matched ? matched.id : '');
     d2TextRef.current = nextSource;
     setD2Text(nextSource);
-    loadSource(nextSource, true);
+    loadSource(nextSource, { preservePositions: true });
   };
 
   const handleRemoveStalePin = (staleId: string) => {
+    const studio = studioRef.current;
+    if (!studio) return;
     flushPendingEdit();
     const current = d2TextRef.current;
-    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(current);
-    const nextSource = removeBebouPosTags(current, [staleId], syntax);
+    const nextSource = studio.removeStalePins(current, [staleId]);
     if (nextSource === current) return;
     const matched = EXAMPLES.find((e) => e.d2 === nextSource);
     setExampleId(matched ? matched.id : '');
     d2TextRef.current = nextSource;
     setD2Text(nextSource);
-    setLoadedSource(nextSource);
+    setStalePins(studio.findStalePins(nextSource));
   };
 
   const handleRemoveAllStalePins = () => {
+    const studio = studioRef.current;
+    if (!studio || stalePins.length === 0) return;
     flushPendingEdit();
-    if (stalePins.length === 0) return;
     const current = d2TextRef.current;
-    const syntax = metaRef.current.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(current);
-    const nextSource = removeBebouPosTags(
+    const nextSource = studio.removeStalePins(
       current,
-      stalePins.map((p) => p.id),
-      syntax
+      stalePins.map((p) => p.id)
     );
     if (nextSource === current) return;
     const matched = EXAMPLES.find((e) => e.d2 === nextSource);
     setExampleId(matched ? matched.id : '');
     d2TextRef.current = nextSource;
     setD2Text(nextSource);
-    setLoadedSource(nextSource);
+    setStalePins(studio.findStalePins(nextSource));
   };
 
-  // Pointer & Wheel Interaction (pan, zoom, live node drag + reflow, group drag, double-click pin)
-  const screenToWorld = (sx: number, sy: number): [number, number] => {
-    const cam = camRef.current;
-    const { w, h } = sizeRef.current;
-    return [(sx - w * 0.5) / cam.zoom + cam.x, (sy - h * 0.5) / cam.zoom + cam.y];
-  };
-
-  const hitTest = (wx: number, wy: number): { kind: 'node'; idx: number } | { kind: 'group'; gidx: number } | null => {
-    const geom = geomRef.current;
-    if (!geom) return null;
-    const n = Math.floor(geom.nodes.length / 5);
-    for (let i = n - 1; i >= 0; i--) {
-      const b = i * 5;
-      const x = geom.nodes[b];
-      const y = geom.nodes[b + 1];
-      const hw = geom.nodes[b + 2] * 0.5;
-      const hh = geom.nodes[b + 3] * 0.5;
-      if (wx >= x - hw && wx <= x + hw && wy >= y - hh && wy <= y + hh) {
-        return { kind: 'node', idx: i };
-      }
-    }
-    const g = Math.floor(geom.groups.length / 5);
-    for (let gi = 0; gi < g; gi++) {
-      const b = gi * 5;
-      const minX = geom.groups[b];
-      const minY = geom.groups[b + 1];
-      const maxX = geom.groups[b + 2];
-      if (wx >= minX && wx <= maxX && wy >= minY - 10 && wy <= minY + 34) {
-        return { kind: 'group', gidx: gi };
-      }
-    }
-    return null;
-  };
-
+  // Pointer & Wheel handlers forwarded directly to Rust
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    const engine = engineRef.current;
-    if (!canvas || !engine) return;
+    const studio = studioRef.current;
+    if (!canvas || !studio) return;
     flushPendingEdit();
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy);
-    const hit = hitTest(wx, wy);
-
+    const hitElement = studio.pointerDown(sx, sy);
+    panStartRef.current = hitElement ? null : { x: sx, y: sy };
     canvas.setPointerCapture(e.pointerId);
     canvas.classList.add('dragging');
-
-    if (hit?.kind === 'node') {
-      const b = hit.idx * 5;
-      const nx = geomRef.current!.nodes[b];
-      const ny = geomRef.current!.nodes[b + 1];
-      const wasPinned = geomRef.current!.nodes[b + 4] > 0.5;
-      engine.beginDragNode(hit.idx);
-      dragRef.current = { kind: 'node', idx: hit.idx, ox: nx - wx, oy: ny - wy, moved: false, wasPinned };
-    } else if (hit?.kind === 'group') {
-      const pinnedBefore = geomRef.current
-        ? collectPinnedPositions(metaRef.current, geomRef.current)
-        : [];
-      engine.beginDragGroup(hit.gidx);
-      dragRef.current = {
-        kind: 'group',
-        gidx: hit.gidx,
-        lastWx: wx,
-        lastWy: wy,
-        moved: false,
-        pinnedBefore,
-      };
-    } else {
-      dragRef.current = {
-        kind: 'pan',
-        startX: sx,
-        startY: sy,
-        camX: camRef.current.x,
-        camY: camRef.current.y,
-      };
-    }
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    const engine = engineRef.current;
-    if (!canvas || !engine) return;
+    const studio = studioRef.current;
+    if (!canvas || !studio) return;
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy);
-    const drag = dragRef.current;
-
-    if (!drag) {
-      const hit = hitTest(wx, wy);
-      const nextHoverNode = hit?.kind === 'node' ? hit.idx : -1;
-      const nextHoverGroup = hit?.kind === 'group' ? hit.gidx : -1;
-      if (nextHoverNode !== hoverNodeRef.current || nextHoverGroup !== hoverGroupRef.current) {
-        hoverNodeRef.current = nextHoverNode;
-        hoverGroupRef.current = nextHoverGroup;
-        dirtyRenderRef.current = true;
-      }
-      canvas.style.cursor = hit ? 'pointer' : 'grab';
-      return;
+    if (panStartRef.current && Math.hypot(sx - panStartRef.current.x, sy - panStartRef.current.y) > 2) {
+      userCameraMovedRef.current = true;
+      autoFitFramesRef.current = 0;
     }
-
-    if (drag.kind === 'node') {
-      drag.moved = true;
-      engine.moveNode(drag.idx, wx + drag.ox, wy + drag.oy);
-      dirtyRenderRef.current = true;
-    } else if (drag.kind === 'group') {
-      drag.moved = true;
-      engine.moveGroupDelta(drag.gidx, wx - drag.lastWx, wy - drag.lastWy);
-      drag.lastWx = wx;
-      drag.lastWy = wy;
-      dirtyRenderRef.current = true;
-    } else {
-      if (Math.hypot(sx - drag.startX, sy - drag.startY) > 2) {
-        userCameraMovedRef.current = true;
-        autoFitFramesRef.current = 0;
-      }
-      camRef.current.x = drag.camX - (sx - drag.startX) / camRef.current.zoom;
-      camRef.current.y = drag.camY - (sy - drag.startY) / camRef.current.zoom;
-      dirtyRenderRef.current = true;
-    }
+    const res = studio.pointerMove(sx, sy);
+    canvas.style.cursor = res.cursor;
+    if (res.dirty) markDirty();
   };
 
   const endDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const drag = dragRef.current;
-    const engine = engineRef.current;
-    if (!drag || !engine) return;
-    if (drag.kind === 'node') {
-      // Shift-release pins node at drop point; already-pinned nodes stay pinned at their new drop point
-      const keepPinned = drag.wasPinned || e.shiftKey;
-      engine.endDragNode(drag.idx, keepPinned);
-      const snap = engine.snapshot();
-      geomRef.current = snap;
-      countPinned(snap);
-      if (keepPinned && (drag.moved || !drag.wasPinned)) {
-        syncPinnedTagsToSource(snap);
-      }
-    } else if (drag.kind === 'group') {
-      engine.endDragGroup(drag.gidx);
-      const snap = engine.snapshot();
-      geomRef.current = snap;
-      if (drag.moved && drag.pinnedBefore.length > 0) {
-        const pinnedAfter = collectPinnedPositions(metaRef.current, snap);
-        const changed =
-          pinnedAfter.length !== drag.pinnedBefore.length ||
-          pinnedAfter.some((p, i) => {
-            const prev = drag.pinnedBefore[i];
-            return (
-              p.id !== prev.id ||
-              Math.abs(p.x - prev.x) > 0.01 ||
-              Math.abs(p.y - prev.y) > 0.01
-            );
-          });
-        if (changed) {
-          syncPinnedTagsToSource(snap);
-        }
-      }
-    }
-    dragRef.current = null;
-    dirtyRenderRef.current = true;
+    const studio = studioRef.current;
+    panStartRef.current = null;
     canvasRef.current?.classList.remove('dragging');
+    if (!studio) return;
+    const res = studio.pointerUp(e.shiftKey);
+    setPinnedCount(res.pinnedCount);
+    setPinnedIds(new Set(res.pinnedIds));
+    if (res.pinsChanged) {
+      syncPosTagsFromWasm(studio);
+    }
+    if (res.dirty) markDirty();
   };
 
   const onDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    const engine = engineRef.current;
-    if (!canvas || !engine) return;
+    const studio = studioRef.current;
+    if (!canvas || !studio) return;
     flushPendingEdit();
     const rect = canvas.getBoundingClientRect();
-    const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-    const hit = hitTest(wx, wy);
-    if (hit?.kind === 'node') {
-      engine.togglePin(hit.idx);
-      const snap = engine.snapshot();
-      geomRef.current = snap;
-      countPinned(snap);
-      syncPinnedTagsToSource(snap);
-      dirtyRenderRef.current = true;
+    const res = studio.doubleClick(e.clientX - rect.left, e.clientY - rect.top);
+    if (res.toggled) {
+      setPinnedCount(res.pinnedCount);
+      setPinnedIds(new Set(res.pinnedIds));
+      syncPosTagsFromWasm(studio);
+      markDirty();
     }
   };
 
   const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    const studio = studioRef.current;
+    if (!canvas || !studio) return;
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const [bx, by] = screenToWorld(sx, sy);
     const factor = e.deltaY < 0 ? 1.1 : 0.91;
-    camRef.current.zoom = Math.max(0.15, Math.min(2.6, camRef.current.zoom * factor));
-    const [ax, ay] = screenToWorld(sx, sy);
-    camRef.current.x += bx - ax;
-    camRef.current.y += by - ay;
+    studio.zoomAt(sx, sy, factor);
     userCameraMovedRef.current = true;
     autoFitFramesRef.current = 0;
-    dirtyRenderRef.current = true;
-    setZoomPct(Math.round(camRef.current.zoom * 100));
+    setZoomPct(Math.round(studio.getCamera().zoom * 100));
+    markDirty();
   };
 
   const adjustZoom = (mult: number) => {
-    camRef.current.zoom = Math.max(0.15, Math.min(2.6, camRef.current.zoom * mult));
+    const studio = studioRef.current;
+    if (!studio) return;
+    studio.zoomAt(sizeRef.current.w * 0.5, sizeRef.current.h * 0.5, mult);
     userCameraMovedRef.current = true;
     autoFitFramesRef.current = 0;
-    dirtyRenderRef.current = true;
-    setZoomPct(Math.round(camRef.current.zoom * 100));
+    setZoomPct(Math.round(studio.getCamera().zoom * 100));
+    markDirty();
   };
 
   const shortcutHandlersRef = useRef({
     relayout: handleScramble,
     fit: () => fitView(),
     unpin: handleUnpinAll,
-    toggleSketch: () => changeSketchMode(!configRef.current.sketch),
+    toggleSketch: () => changeSketchMode(!sketchModeRef.current),
     zoomIn: () => adjustZoom(1.18),
     zoomOut: () => adjustZoom(1 / 1.18),
   });
@@ -1217,7 +993,7 @@ export default function TopoApp() {
     relayout: handleScramble,
     fit: () => fitView(),
     unpin: handleUnpinAll,
-    toggleSketch: () => changeSketchMode(!configRef.current.sketch),
+    toggleSketch: () => changeSketchMode(!sketchModeRef.current),
     zoomIn: () => adjustZoom(1.18),
     zoomOut: () => adjustZoom(1 / 1.18),
   };
@@ -1267,39 +1043,27 @@ export default function TopoApp() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const currentRenderOpts = () => ({
-    ...renderOptsRef.current,
-    hoverNode: -1,
-    hoverGroup: -1,
-    elapsedSec: 0,
-  });
-
   const handleExport = (fmt: 'png' | 'svg' | 'pdf') => {
-    const engine = engineRef.current;
-    const geom = geomRef.current;
-    if (!engine || !geom) return;
-    const bounds = engine.bounds();
-    const base = `diagrams-${exampleId}-${themeId}${sketchMode ? '-sketch' : ''}`;
-    if (fmt === 'png') exportDiagramPNG(`${base}.png`, metaRef.current, geom, bounds, currentRenderOpts());
-    else if (fmt === 'svg') exportDiagramSVG(`${base}.svg`, metaRef.current, geom, bounds, currentRenderOpts());
-    else exportDiagramPDF(`${base}.pdf`, metaRef.current, geom, bounds, currentRenderOpts());
+    const studio = studioRef.current;
+    if (!studio) return;
+    const base = `diagrams-${exampleId || 'custom'}-${themeId}${sketchMode ? '-sketch' : ''}`;
+    if (fmt === 'svg') {
+      const svg = studio.exportSvg();
+      downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${base}.svg`);
+    } else if (fmt === 'png') {
+      const bytes = studio.exportPng({ scale: 2 });
+      downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'image/png' }), `${base}.png`);
+    } else {
+      const bytes = studio.exportPdf(3);
+      downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }), `${base}.pdf`);
+    }
   };
 
-  const hasCustomClassColor = classPalette.entries.some((e) => e.isCustom);
-  const themeSwatches = useMemo(() => getThemeSwatches(themeId), [themeId]);
+  const hasCustomClassColor = palette.entries.some((e) => e.isCustom);
   const activePickerEntry = openPicker
-    ? classPalette.entries.find((e) => e.cls === openPicker.cls) ?? null
+    ? palette.entries.find((e) => e.cls === openPicker.cls) ?? null
     : null;
   const syntaxLabel = metaState.syntax === 'mermaid' ? 'Mermaid' : 'D2';
-  const stalePins = useMemo(() => {
-    if (!loadedSource) return [];
-    const syntax = metaState.syntax === 'mermaid' ? 'mermaid' : detectDiagramSyntax(loadedSource);
-    return findStaleBebouPosTags(
-      loadedSource,
-      metaState.nodes.map((n) => n.id),
-      syntax
-    );
-  }, [loadedSource, metaState]);
   const hiddenLegendCount =
     !legendShowAll && legendData.colors.length > LEGEND_INLINE_LIMIT
       ? legendData.colors.length - LEGEND_INLINE_LIMIT
@@ -1311,81 +1075,81 @@ export default function TopoApp() {
     <div className={`shell${embedMode ? ' embed-mode' : ''}`} data-theme={activeTheme.dark ? 'dark' : 'light'}>
       {!embedMode && (
         <header className="topbar">
-        <div className="group-row">
-          <div className="brand">
-            <img src="/favicon.svg" alt="Diagrams" />
-            <h1>Diagrams</h1>
-            <nav className="brand-links" aria-label="Links">
-              <a className="author-link" href="https://bebou.app">
-                bebou.app
-              </a>
-              <a
-                className="author-link"
-                href="https://x.com/pierre_paci"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                @pierre_paci
-              </a>
-            </nav>
+          <div className="group-row">
+            <div className="brand">
+              <img src="/favicon.svg" alt="Diagrams" />
+              <h1>Diagrams</h1>
+              <nav className="brand-links" aria-label="Links">
+                <a className="author-link" href="https://bebou.app">
+                  bebou.app
+                </a>
+                <a
+                  className="author-link"
+                  href="https://x.com/pierre_paci"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  @pierre_paci
+                </a>
+              </nav>
+            </div>
+            <span className="sep" />
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={codeOpen}
+              title="Toggle Code pane (C)"
+              onClick={() => setCodeOpen((v) => !v)}
+            >
+              Code
+            </button>
           </div>
-          <span className="sep" />
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={codeOpen}
-            title="Toggle Code pane (C)"
-            onClick={() => setCodeOpen((v) => !v)}
-          >
-            Code
-          </button>
-        </div>
 
-        <div className="group-row">
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={animateEdges}
-            onClick={() => changeAnimateEdges(!animateEdges)}
-          >
-            Animate
-          </button>
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={sketchMode}
-            title="Toggle Sketch mode (S)"
-            onClick={() => changeSketchMode(!sketchMode)}
-          >
-            Sketch
-          </button>
-          <button type="button" className="btn" title="Re-layout diagram (R)" onClick={handleScramble}>
-            Re-layout
-          </button>
-          <button type="button" className="btn" title="Fit to view (F)" onClick={() => fitView()}>
-            Fit
-          </button>
-          <span className="sep" />
-          <button type="button" className="btn" onClick={() => handleExport('png')}>
-            PNG
-          </button>
-          <button type="button" className="btn" onClick={() => handleExport('svg')}>
-            SVG
-          </button>
-          <button type="button" className="btn primary" onClick={() => handleExport('pdf')}>
-            PDF
-          </button>
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={panelOpen}
-            title="Toggle Engine panel (E)"
-            onClick={() => setPanelOpen((v) => !v)}
-          >
-            Engine
-          </button>
-        </div>
-      </header>
+          <div className="group-row">
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={animateEdges}
+              onClick={() => changeAnimateEdges(!animateEdges)}
+            >
+              Animate
+            </button>
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={sketchMode}
+              title="Toggle Sketch mode (S)"
+              onClick={() => changeSketchMode(!sketchMode)}
+            >
+              Sketch
+            </button>
+            <button type="button" className="btn" title="Re-layout diagram (R)" onClick={handleScramble}>
+              Re-layout
+            </button>
+            <button type="button" className="btn" title="Fit to view (F)" onClick={() => fitView()}>
+              Fit
+            </button>
+            <span className="sep" />
+            <button type="button" className="btn" onClick={() => handleExport('png')}>
+              PNG
+            </button>
+            <button type="button" className="btn" onClick={() => handleExport('svg')}>
+              SVG
+            </button>
+            <button type="button" className="btn primary" onClick={() => handleExport('pdf')}>
+              PDF
+            </button>
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={panelOpen}
+              title="Toggle Engine panel (E)"
+              onClick={() => setPanelOpen((v) => !v)}
+            >
+              Engine
+            </button>
+          </div>
+        </header>
       )}
 
       <div className="workspace">
@@ -1633,33 +1397,35 @@ export default function TopoApp() {
 
         {!embedMode && panelOpen && (
           <aside className="pane pane-right" aria-label="Style and force engine controls">
-            <section className="sec">
-              <div className="sec-title">
-                <span>Theme</span>
-              </div>
-              <div className="grid-2">
-                {THEME_LIST.map((th) => (
-                  <button
-                    key={th.id}
-                    type="button"
-                    className="btn theme-btn"
-                    aria-pressed={themeId === th.id}
-                    onClick={() => changeTheme(th.id)}
-                  >
-                    <span
-                      className="swatch"
-                      style={{ background: th.canvasBg, borderColor: th.nodeStroke }}
-                    />
-                    <span>{th.name}</span>
-                  </button>
-                ))}
-              </div>
-            </section>
-
-            {classPalette.entries.length > 0 && (
+            {themes.length > 0 && (
               <section className="sec">
                 <div className="sec-title">
-                  <span>Classes ({classPalette.entries.length})</span>
+                  <span>Theme</span>
+                </div>
+                <div className="grid-2">
+                  {themes.map((th) => (
+                    <button
+                      key={th.id}
+                      type="button"
+                      className="btn theme-btn"
+                      aria-pressed={themeId === th.id}
+                      onClick={() => changeTheme(th.id)}
+                    >
+                      <span
+                        className="swatch"
+                        style={{ background: th.canvasBg, borderColor: th.nodeStroke }}
+                      />
+                      <span>{th.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {palette.entries.length > 0 && (
+              <section className="sec">
+                <div className="sec-title">
+                  <span>Classes ({palette.entries.length})</span>
                   {hasCustomClassColor && (
                     <button
                       type="button"
@@ -1671,7 +1437,7 @@ export default function TopoApp() {
                   )}
                 </div>
                 <div className="class-color-list" aria-label="Class color controls">
-                  {classPalette.entries.map((entry) => (
+                  {palette.entries.map((entry) => (
                     <div key={entry.cls} className="class-color-row">
                       <button
                         type="button"
@@ -1745,29 +1511,36 @@ export default function TopoApp() {
               </label>
             </section>
 
-            <section className="sec">
-              <div className="sec-title">
-                <span>Force presets</span>
-              </div>
-              {PRESET_LIST.map((pr) => (
-                <button
-                  key={pr.id}
-                  type="button"
-                  className="btn preset-btn"
-                  aria-pressed={presetId === pr.id}
-                  onClick={() => selectPreset(pr.id)}
-                >
-                  <span>{pr.name}</span>
-                  <small>{pr.desc}</small>
-                </button>
-              ))}
-            </section>
+            {presets.length > 0 && (
+              <section className="sec">
+                <div className="sec-title">
+                  <span>Force presets</span>
+                </div>
+                {presets.map((pr) => (
+                  <button
+                    key={pr.id}
+                    type="button"
+                    className="btn preset-btn"
+                    aria-pressed={presetId === pr.id}
+                    onClick={() => selectPreset(pr.id)}
+                  >
+                    <span>{pr.name}</span>
+                    <small>{pr.desc}</small>
+                  </button>
+                ))}
+              </section>
+            )}
 
             <section className="sec">
               <div className="sec-title">
                 <span>Engine tuning</span>
                 {pinnedCount > 0 && (
-                  <button type="button" className="btn" style={{ padding: '2px 7px', fontSize: 11 }} onClick={handleUnpinAll}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '2px 7px', fontSize: 11 }}
+                    onClick={handleUnpinAll}
+                  >
                     Unpin ({pinnedCount})
                   </button>
                 )}
@@ -1890,7 +1663,7 @@ export default function TopoApp() {
         )}
       </div>
 
-      {openPicker && activePickerEntry && (
+      {openPicker && activePickerEntry && themeSwatches.length > 0 && (
         <div
           ref={pickerRef}
           className="swatch-popover"
@@ -1924,7 +1697,7 @@ export default function TopoApp() {
                   className={`swatch-chip${selected ? ' selected' : ''}`}
                   style={{
                     background: sw.hex,
-                    color: pickReadableTextColor(sw.hex),
+                    color: swatchCheckColor(sw.hex),
                   }}
                   onClick={() => setClassColor(activePickerEntry.cls, `palette:${idx}`)}
                 >

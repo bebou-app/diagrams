@@ -6,14 +6,15 @@
   "scripts": {
     "dev": "npm run build:wasm && next dev",
     "build:wasm": "node scripts/build-wasm.mjs",
+    "build:cli": "cargo build --release --bin bebou-diagrams",
     "build": "next build",
     "build:all": "npm run build:wasm && npm run build",
-    "render": "node scripts/render-diagram.mjs",
+    "render": "node scripts/run-cli.mjs",
     "start": "npx serve out",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:rust": "cargo test --release --manifest-path engine/Cargo.toml",
-    "ci": "npm run test:rust && npm run build:wasm && npm test && npm run typecheck && npm run build",
+    "test:rust": "cargo test --release --workspace -- --test-threads=1",
+    "ci": "npm run test:rust && npm run build:wasm && npm run build:cli && npm test && npm run typecheck && npm run build",
     "deploy": "npm run build:all && wrangler deploy",
     "preview": "npm run build && wrangler dev"
   },

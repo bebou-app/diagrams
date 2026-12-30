@@ -1,0 +1,29 @@
+# @bebou theme: swiss
+# @bebou legend: on
+# @bebou routing: step
+# @bebou color security: #DC2626
+# @bebou color flux: palette:3
+
+# Unicode arrows/accents/guillemets/CJK, multiline \n labels, pinned nodes & custom colors
+entree: "Passerelle «API»\nEntrée Principale" {
+  icon: k8s/ingress
+  class: anchor
+}
+moteur: "Moteur Résumé\n日本語 · 処理" {
+  icon: gcp/gke
+}
+stockage: "Base Données\nSQL → Archive" {
+  icon: aws/rds
+  shape: cylinder
+}
+controle: "Contrôle Sécurité\nTLS ✓" {
+  icon: sec/firewall
+}
+
+entree -> moteur: "Requêtes\nHTTPS → gRPC" { class: flux }
+moteur -> stockage: "Écriture\nUTF-8 · OK" { class: data }
+entree -> controle: "Audit\n«zero-trust»" { style.stroke-dash: 4; class: security }
+controle -> moteur: "Autorisé → OK" { class: security }
+
+# @bebou pos entree: -320,-40
+# @bebou pos stockage: 320,80

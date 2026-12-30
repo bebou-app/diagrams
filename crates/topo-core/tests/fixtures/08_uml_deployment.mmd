@@ -1,0 +1,25 @@
+C4Deployment
+  %% UML Deployment diagram with 3D <<device>> & <<execution environment>> nodes
+  Deployment_Node(edge, "Edge PoP", "device") {
+    Container(waf, "Envoy TLS Proxy", "artifact")
+  }
+  Deployment_Node(app_node, "K8s Worker · eu-west", "device") {
+    Deployment_Node(runtime, "containerd", "execution environment") {
+      Container(api, "orders-api.oci", "artifact")
+      Container(worker, "billing-worker.oci", "artifact")
+    }
+  }
+  Deployment_Node(db_node, "DB Primary Host", "device") {
+    Deployment_Node(pg_env, "PostgreSQL 16", "execution environment") {
+      ContainerDb(pg, "orders_prod.db", "database")
+    }
+  }
+  Deployment_Node(mq_node, "Broker Cluster", "device") {
+    ContainerQueue(mq, "NATS JetStream", "queue")
+  }
+
+  Rel(waf, api, "Ingress", "https")
+  Rel(api, pg, "Queries", "sql")
+  Rel(api, mq, "Publish", "amqp")
+  Rel(mq, worker, "Consume", "amqp")
+  Rel(worker, pg, "Settlement", "sql")

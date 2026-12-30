@@ -1,0 +1,540 @@
+mod video;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use clap::{CommandFactory, Parser, ValueEnum};
+use serde::Serialize;
+use tiny_skia::Pixmap;
+use topo_core::camera::FitCameraOptions;
+use topo_core::engine::{DiagramEngine, ExportPngOptions, ExportSceneOptions, LoadOptions};
+use topo_core::fonts::FontRegistry;
+use topo_core::pdf::build_pdf_bytes;
+use topo_core::render::{RenderCache, encode_jpeg, render_scene};
+use topo_core::themes::ThemeId;
+
+use crate::video::{EncoderKind, ResolvedStage, VideoConfig, count_ortho_bends, load_stages_file, render_mp4};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EncoderArg {
+    Auto,
+    X264,
+    Videotoolbox,
+}
+
+impl From<EncoderArg> for EncoderKind {
+    fn from(arg: EncoderArg) -> Self {
+        match arg {
+            EncoderArg::Auto => EncoderKind::Auto,
+            EncoderArg::X264 => EncoderKind::X264,
+            EncoderArg::Videotoolbox => EncoderKind::Videotoolbox,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "bebou-diagrams",
+    about = "Standalone pure-Rust CLI renderer for Bebou Diagrams (SVG, PNG, PDF, deterministic 60fps MP4, & deep-link URLs)."
+)]
+struct Cli {
+    /// Input diagram file (.d2 or .mmd). Optional when --stages is provided.
+    input: Option<PathBuf>,
+
+    /// Output path (.svg, .png, .pdf, or .mp4)
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Viewport/video dimensions WxH (default: 1600x900; auto-bounds for PNG/PDF when omitted)
+    #[arg(long)]
+    size: Option<String>,
+
+    /// Resolution scale factor (default: 2.0 for PNG, 3.0 for PDF, 1.0 for MP4)
+    #[arg(long)]
+    scale: Option<f32>,
+
+    /// Video frame rate for MP4 (default: 60)
+    #[arg(long, default_value_t = 60.0)]
+    fps: f64,
+
+    /// Video duration in seconds for single-diagram MP4 (default: 8)
+    #[arg(long, default_value_t = 8.0)]
+    duration: f64,
+
+    /// Encode all-intra H.264 (-g 1) for instant frame-accurate bebou-motion VideoPlate seeking
+    #[arg(long)]
+    all_intra: bool,
+
+    /// H.264 encoder for MP4 output
+    #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
+    encoder: EncoderArg,
+
+    /// Theme fallback when no @bebou theme tag is present (swiss, bento, blueprint, paper, darkops)
+    #[arg(long)]
+    theme: Option<String>,
+
+    /// Multi-stage progressive reveal timeline JSON file
+    #[arg(long)]
+    stages: Option<PathBuf>,
+
+    /// Print https://diagrams.bebou.app/#d2=... share link
+    #[arg(long)]
+    print_url: bool,
+
+    /// Print JSON render/layout metrics summary
+    #[arg(long)]
+    metrics_json: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsReport {
+    format: &'static str,
+    output: String,
+    nodes: usize,
+    edges: usize,
+    groups: usize,
+    crossings: usize,
+    bends: usize,
+    bounds: [f32; 4],
+    width: f32,
+    height: f32,
+    scale: f32,
+    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frames: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoder: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    all_intra: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stages: Option<usize>,
+}
+
+fn parse_size(size_str: &str) -> Result<(u32, u32), String> {
+    let trimmed = size_str.trim();
+    let (ws, hs) = trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))
+        .ok_or_else(|| format!("Invalid --size \"{size_str}\". Expected WxH (e.g. 1600x900)."))?;
+    let w: u32 = ws
+        .parse()
+        .map_err(|_| format!("Invalid --size \"{size_str}\". Expected WxH (e.g. 1600x900)."))?;
+    let h: u32 = hs
+        .parse()
+        .map_err(|_| format!("Invalid --size \"{size_str}\". Expected WxH (e.g. 1600x900)."))?;
+    if w < 64 || h < 64 {
+        return Err(format!("--size must be at least 64x64 (got {size_str})."));
+    }
+    Ok((w, h))
+}
+
+fn parse_theme(raw: &str) -> Result<ThemeId, String> {
+    ThemeId::from_str_id(raw).ok_or_else(|| {
+        format!(
+            "Invalid --theme \"{raw}\". Valid themes: swiss, bento, blueprint, paper, darkops"
+        )
+    })
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create output directory \"{}\": {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_metrics(report: &MetricsReport, print_url_used: bool) -> Result<(), String> {
+    let json = serde_json::to_string(report)
+        .map_err(|e| format!("Failed to serialize metrics JSON: {e}"))?;
+    if print_url_used {
+        eprintln!("{json}");
+    } else {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+fn run() -> Result<ExitCode, String> {
+    let cli = Cli::parse();
+
+    let stages_cfg = match &cli.stages {
+        Some(path) => Some(load_stages_file(path)?),
+        None => None,
+    };
+
+    if cli.input.is_none() && stages_cfg.is_none() {
+        let mut cmd = Cli::command();
+        let _ = cmd.print_help();
+        eprintln!();
+        return Ok(ExitCode::from(2));
+    }
+
+    let theme_override = match &cli.theme {
+        Some(raw) => Some(parse_theme(raw)?),
+        None => None,
+    };
+
+    let primary_source = match &cli.input {
+        Some(path) => fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read input \"{}\": {e}", path.display()))?,
+        None => stages_cfg
+            .as_ref()
+            .and_then(|(s, _)| s.last())
+            .map(|s| s.source.clone())
+            .ok_or_else(|| "No input diagram source available.".to_string())?,
+    };
+
+    if cli.print_url {
+        let encoded = URL_SAFE_NO_PAD.encode(primary_source.as_bytes());
+        let query = match theme_override {
+            Some(t) => format!("?theme={}", t.as_str()),
+            None => String::new(),
+        };
+        println!("https://diagrams.bebou.app/{query}#d2={encoded}");
+        if cli.out.is_none() {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    let out_path = cli.out.ok_or_else(|| {
+        "Missing required --out <file.svg|file.png|file.pdf|file.mp4> (or pass --print-url)."
+            .to_string()
+    })?;
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "svg" | "png" | "pdf" | "mp4") {
+        return Err(format!(
+            "Unsupported output extension \".{ext}\". Use .svg, .png, .pdf, or .mp4."
+        ));
+    }
+
+    let explicit_size = cli.size.is_some();
+    let (width, height) = match &cli.size {
+        Some(s) => parse_size(s)?,
+        None => (1600, 900),
+    };
+    let scale = match cli.scale {
+        Some(s) => s,
+        None => match ext.as_str() {
+            "png" => 2.0,
+            "pdf" => 3.0,
+            _ => 1.0,
+        },
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "Invalid --scale \"{scale}\". Must be a positive finite number."
+        ));
+    }
+    if !cli.fps.is_finite() || cli.fps < 1.0 || cli.fps > 240.0 {
+        return Err(format!(
+            "Invalid --fps \"{}\". Expected 1..=240.",
+            cli.fps
+        ));
+    }
+    if !cli.duration.is_finite() || cli.duration <= 0.0 {
+        return Err(format!(
+            "Invalid --duration \"{}\". Must be a positive finite number.",
+            cli.duration
+        ));
+    }
+
+    if ext == "mp4" {
+        let (stages, lock_camera_to_final) = match stages_cfg {
+            Some(pair) => pair,
+            None => (
+                vec![ResolvedStage {
+                    source: primary_source,
+                    duration: cli.duration,
+                    preserve_positions: false,
+                    settle_ticks: 240,
+                }],
+                false,
+            ),
+        };
+        let stats = render_mp4(&VideoConfig {
+            out_path: out_path.clone(),
+            width,
+            height,
+            scale,
+            fps: cli.fps,
+            all_intra: cli.all_intra,
+            encoder: cli.encoder.into(),
+            theme_override,
+            lock_camera_to_final,
+            stages,
+        })?;
+        eprintln!(
+            "Rendered MP4 ({}x{}, {} frames @ {} fps{}{}, {:.1} render fps) -> {}",
+            stats.pixel_width,
+            stats.pixel_height,
+            stats.total_frames,
+            cli.fps,
+            if cli.all_intra { ", all-intra" } else { "" },
+            format!(", {}", stats.encoder_name),
+            stats.render_fps,
+            out_path.display()
+        );
+        if cli.metrics_json {
+            emit_metrics(
+                &MetricsReport {
+                    format: "mp4",
+                    output: out_path.display().to_string(),
+                    nodes: stats.nodes,
+                    edges: stats.edges,
+                    groups: stats.groups,
+                    crossings: stats.crossings,
+                    bends: stats.bends,
+                    bounds: stats.bounds,
+                    width: stats.pixel_width as f32,
+                    height: stats.pixel_height as f32,
+                    scale,
+                    elapsed_ms: stats.elapsed_ms,
+                    frames: Some(stats.total_frames),
+                    fps: Some(cli.fps),
+                    render_fps: Some(stats.render_fps),
+                    encoder: Some(stats.encoder_name),
+                    all_intra: Some(cli.all_intra),
+                    stages: Some(stats.stage_count),
+                },
+                cli.print_url,
+            )?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Single-shot SVG / PNG / PDF render.
+    let t0 = Instant::now();
+    let mut engine = DiagramEngine::with_fonts(FontRegistry::with_bundled_fonts());
+    let load_res = engine.load_source(
+        &primary_source,
+        LoadOptions {
+            preserve_positions: false,
+            theme_override,
+            reset_to_defaults: true,
+            settle_ticks: None,
+        },
+    );
+
+    let (graph, layout, _, _) = engine.inspect();
+    let crossings = layout.straight_crossing_count(graph);
+    let bends = count_ortho_bends(&engine);
+
+    match ext.as_str() {
+        "svg" => {
+            let svg = engine.export_svg();
+            ensure_parent_dir(&out_path)?;
+            fs::write(&out_path, svg.as_bytes())
+                .map_err(|e| format!("Failed to write SVG \"{}\": {e}", out_path.display()))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("Rendered SVG (Rust native) -> {}", out_path.display());
+            if cli.metrics_json {
+                let bw = load_res.bounds[2] - load_res.bounds[0];
+                let bh = load_res.bounds[3] - load_res.bounds[1];
+                emit_metrics(
+                    &MetricsReport {
+                        format: "svg",
+                        output: out_path.display().to_string(),
+                        nodes: load_res.node_count,
+                        edges: load_res.edge_count,
+                        groups: load_res.group_count,
+                        crossings,
+                        bends,
+                        bounds: load_res.bounds,
+                        width: bw,
+                        height: bh,
+                        scale: 1.0,
+                        elapsed_ms,
+                        frames: None,
+                        fps: None,
+                        render_fps: None,
+                        encoder: None,
+                        all_intra: None,
+                        stages: None,
+                    },
+                    cli.print_url,
+                )?;
+            }
+        }
+        "png" => {
+            let opts = if explicit_size {
+                engine.set_viewport(width as f32, height as f32, scale);
+                let cam = engine.fit_view(&FitCameraOptions::default());
+                ExportPngOptions {
+                    scale,
+                    width: Some(width as f32),
+                    height: Some(height as f32),
+                    camera: Some(cam),
+                    animate_edges: false,
+                    elapsed_sec: 0.0,
+                }
+            } else {
+                ExportPngOptions {
+                    scale,
+                    width: None,
+                    height: None,
+                    camera: None,
+                    animate_edges: false,
+                    elapsed_sec: 0.0,
+                }
+            };
+            let png = engine.export_png(opts)?;
+            ensure_parent_dir(&out_path)?;
+            fs::write(&out_path, &png)
+                .map_err(|e| format!("Failed to write PNG \"{}\": {e}", out_path.display()))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if explicit_size {
+                eprintln!(
+                    "Rendered PNG ({width}x{height} @ {scale}x) -> {}",
+                    out_path.display()
+                );
+            } else {
+                eprintln!("Rendered PNG (bounds @ {scale}x) -> {}", out_path.display());
+            }
+            if cli.metrics_json {
+                let (rw, rh) = if explicit_size {
+                    ((width as f32 * scale).ceil(), (height as f32 * scale).ceil())
+                } else {
+                    (
+                        ((load_res.bounds[2] - load_res.bounds[0]).max(340.0) * scale).ceil(),
+                        ((load_res.bounds[3] - load_res.bounds[1]).max(100.0) * scale).ceil(),
+                    )
+                };
+                emit_metrics(
+                    &MetricsReport {
+                        format: "png",
+                        output: out_path.display().to_string(),
+                        nodes: load_res.node_count,
+                        edges: load_res.edge_count,
+                        groups: load_res.group_count,
+                        crossings,
+                        bends,
+                        bounds: load_res.bounds,
+                        width: rw,
+                        height: rh,
+                        scale,
+                        elapsed_ms,
+                        frames: None,
+                        fps: None,
+                        render_fps: None,
+                        encoder: None,
+                        all_intra: None,
+                        stages: None,
+                    },
+                    cli.print_url,
+                )?;
+            }
+        }
+        "pdf" => {
+            let pdf_scale = scale.clamp(1.0, 4.0);
+            let (pdf, rw, rh) = if explicit_size {
+                engine.set_viewport(width as f32, height as f32, pdf_scale);
+                let cam = engine.fit_view(&FitCameraOptions::default());
+                let scene = engine.build_export_scene(ExportSceneOptions {
+                    width: Some(width as f32),
+                    height: Some(height as f32),
+                    camera: Some(cam),
+                    animate_edges: false,
+                    elapsed_sec: 0.0,
+                });
+                let pw = (scene.width * pdf_scale).ceil().max(1.0) as u32;
+                let ph = (scene.height * pdf_scale).ceil().max(1.0) as u32;
+                let mut pm = Pixmap::new(pw, ph)
+                    .ok_or_else(|| format!("Failed to allocate {pw}x{ph} PDF pixmap"))?;
+                let mut cache = RenderCache::new();
+                render_scene(
+                    &scene,
+                    &mut pm,
+                    pdf_scale,
+                    engine.fonts_mut(),
+                    &mut cache,
+                );
+                let jpeg = encode_jpeg(&pm, 95)?;
+                (
+                    build_pdf_bytes(&jpeg, pw, ph, scene.width, scene.height),
+                    pw as f32,
+                    ph as f32,
+                )
+            } else {
+                let bytes = engine.export_pdf(pdf_scale)?;
+                (
+                    bytes,
+                    ((load_res.bounds[2] - load_res.bounds[0]).max(340.0) * pdf_scale).ceil(),
+                    ((load_res.bounds[3] - load_res.bounds[1]).max(100.0) * pdf_scale).ceil(),
+                )
+            };
+            ensure_parent_dir(&out_path)?;
+            fs::write(&out_path, &pdf)
+                .map_err(|e| format!("Failed to write PDF \"{}\": {e}", out_path.display()))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if explicit_size {
+                eprintln!(
+                    "Rendered PDF ({width}x{height} @ {pdf_scale}x) -> {}",
+                    out_path.display()
+                );
+            } else {
+                eprintln!(
+                    "Rendered PDF (bounds @ {pdf_scale}x) -> {}",
+                    out_path.display()
+                );
+            }
+            if cli.metrics_json {
+                emit_metrics(
+                    &MetricsReport {
+                        format: "pdf",
+                        output: out_path.display().to_string(),
+                        nodes: load_res.node_count,
+                        edges: load_res.edge_count,
+                        groups: load_res.group_count,
+                        crossings,
+                        bends,
+                        bounds: load_res.bounds,
+                        width: rw,
+                        height: rh,
+                        scale: pdf_scale,
+                        elapsed_ms,
+                        frames: None,
+                        fps: None,
+                        render_fps: None,
+                        encoder: None,
+                        all_intra: None,
+                        stages: None,
+                    },
+                    cli.print_url,
+                )?;
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}

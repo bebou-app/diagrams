@@ -2,8 +2,7 @@
 
 import { useEffect, useRef } from 'react';
 import { CANVAS_GESTURES, KEYBOARD_SHORTCUTS } from '@/lib/shortcuts';
-import type { DiagramTheme } from '@/lib/themes';
-import type { DiagramSyntax } from '@/lib/types';
+import type { DiagramSyntax, DiagramTheme } from '@/lib/types';
 
 interface HelpMenuProps {
   open: boolean;

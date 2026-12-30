@@ -1,0 +1,40 @@
+# 3-level nested groups with sibling leaves at every level
+edge_gw: Edge Gateway {
+  icon: aws/cloudfront
+  class: anchor
+}
+audit_sink: Global Audit {
+  icon: aws/s3
+  shape: cylinder
+}
+
+org: Platform Org {
+  org_proxy: Org Ingress { icon: k8s/ingress }
+  org_kms: Org KMS { icon: aws/kms }
+
+  region: Region · eu-west {
+    reg_lb: Regional LB { icon: aws/alb }
+    reg_cache: Regional Cache { icon: aws/rds; shape: cylinder }
+
+    cluster: EKS Cluster {
+      api: Core API { icon: k8s/pod }
+      worker: Job Worker { icon: k8s/deploy }
+      svc: Internal Svc { icon: k8s/svc }
+    }
+  }
+
+  shared: Shared Services {
+    idp: Identity Provider { icon: azure/entra }
+    vault: Secret Vault { icon: azure/keyvault }
+  }
+}
+
+edge_gw -> org.org_proxy: HTTPS { class: network }
+org.org_proxy -> org.region.reg_lb: mTLS { class: network }
+org.region.reg_lb -> org.region.cluster.api: HTTP/2 { class: network }
+org.region.cluster.api -> org.region.cluster.svc: gRPC { class: network }
+org.region.cluster.svc -> org.region.cluster.worker: Dispatch { class: event }
+org.region.cluster.api -> org.region.reg_cache: Read { class: data }
+org.shared.idp -> org.region.cluster.api: OIDC { class: auth }
+org.shared.vault -> org.org_kms: Wrap Key { style.stroke-dash: 4; class: auth }
+org.region.cluster.worker -> audit_sink: Archive { style.stroke-dash: 4; class: telemetry }

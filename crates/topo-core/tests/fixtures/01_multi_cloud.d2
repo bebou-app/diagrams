@@ -1,0 +1,60 @@
+# Multi-cloud Kubernetes + analytics topology
+cdn: CloudFront CDN {
+  icon: aws/cloudfront
+  class: anchor
+}
+idp: Azure Entra ID {
+  icon: azure/entra
+}
+
+aws: AWS · us-east-1 {
+  alb: Application LB {
+    icon: aws/alb
+  }
+  eks: EKS Cluster {
+    ingress: Ingress Ctrl { icon: k8s/ingress }
+    api: API Service { icon: k8s/pod }
+    worker: Stream Worker { icon: k8s/deploy }
+  }
+  rds: Aurora Postgres {
+    icon: aws/rds
+    shape: cylinder
+  }
+  s3: Object Store {
+    icon: aws/s3
+    shape: cylinder
+  }
+}
+
+gcp: GCP · europe-west1 {
+  pubsub: Pub/Sub Bus {
+    icon: gcp/pubsub
+    shape: queue
+  }
+  gke: ML Inference {
+    icon: gcp/gke
+  }
+  bq: BigQuery {
+    icon: gcp/bigquery
+    shape: cylinder
+  }
+}
+
+azure: Azure · westeurope {
+  aks: Admin Portal { icon: azure/aks }
+  kv: Key Vault { icon: azure/keyvault }
+}
+
+cdn -> aws.alb: HTTPS :443 { class: network }
+aws.alb -> aws.eks.ingress: TLS 1.3 { class: network }
+aws.eks.ingress -> aws.eks.api: HTTP/2 { class: network }
+aws.eks.api -> aws.rds: SQL :5432 { class: data }
+aws.eks.api -> aws.eks.worker: gRPC { class: network }
+aws.eks.worker -> aws.s3: PutObject { class: data }
+aws.eks.worker -> gcp.pubsub: WireGuard VPN { style.stroke-dash: 5; class: event }
+gcp.pubsub -> gcp.bq: CDC Stream { class: data }
+gcp.pubsub -> gcp.gke: Batch Jobs { class: event }
+idp -> azure.aks: OIDC SSO { class: auth }
+idp -> aws.eks.api: JWT Verify { style.stroke-dash: 4; class: auth }
+azure.aks -> azure.kv: Secrets { class: auth }
+azure.aks -> aws.eks.api: Private Link { class: network }

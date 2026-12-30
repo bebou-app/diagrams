@@ -11,6 +11,8 @@ export type EdgeMarker =
   | 'filled-diamond'
   | 'hollow-diamond';
 
+export type Bounds = [number, number, number, number];
+
 export interface NodeMeta {
   id: string;
   label: string;
@@ -76,16 +78,8 @@ export interface ForcePreset {
   id: PresetId;
   name: string;
   desc: string;
-  params: ForceParams;
   recommendedRouting: RoutingMode;
-}
-
-export interface FrameGeometry {
-  nodes: Float32Array;       // [x, y, w, h, pinned] * N
-  groups: Float32Array;      // [min_x, min_y, max_x, max_y, depth] * G
-  edgesMeta: Float32Array;   // [kind(0=ortho,1=cubic), pt_offset, pt_count, start_angle, end_angle, total_len] * E
-  edgesPoints: Float32Array; // [x, y, ...]
-  labels: Float32Array;      // [edge_idx, x, y, w, h, anchor_x, anchor_y] * L
+  params: ForceParams;
 }
 
 export interface Camera {
@@ -94,20 +88,220 @@ export interface Camera {
   zoom: number;
 }
 
-export interface RenderOptions {
-  themeId: ThemeId;
+export interface DiagramTheme {
+  id: ThemeId;
+  name: string;
+  dark: boolean;
+  canvasBg: string;
+  gridColor: string;
+  gridType: 'dots' | 'lines';
+  groupFill: string;
+  groupFillNested: string;
+  groupStroke: string;
+  groupDash: number[];
+  groupRadius: number;
+  groupHeaderBg: string;
+  groupTitle: string;
+  nodeFill: string;
+  nodeStroke: string;
+  nodeStrokeWidth: number;
+  nodeShadow: string;
+  nodeText: string;
+  nodeSub: string;
+  anchorFill: string;
+  anchorStroke: string;
+  anchorText: string;
+  anchorSub: string;
+  edgeColor: string;
+  edgeWidth: number;
+  labelBg: string;
+  labelBorder: string;
+  labelText: string;
+  okColor: string;
+  warnColor: string;
+  dangerColor: string;
+  netColor: string;
+  dataColor: string;
+  authColor: string;
+  eventColor: string;
+  accentColor: string;
+  hudBg: string;
+  hudBorder: string;
+  hudText: string;
+}
+
+export interface ThemeSwatch {
+  name: string;
+  hex: string;
+}
+
+export interface ThemeWithSwatches extends DiagramTheme {
+  swatches: ThemeSwatch[];
+}
+
+export interface ThemesAndPresets {
+  themes: ThemeWithSwatches[];
+  presets: ForcePreset[];
+}
+
+export interface PinnedNodePosition {
+  id: string;
+  x: number;
+  y: number;
+}
+
+export interface BebouDiagramConfig {
+  theme: ThemeId;
+  routing: RoutingMode;
+  card: NodeCardStyle;
+  sketch: boolean;
+  grid: boolean;
+  labels: boolean;
+  legend: boolean;
+  animate: boolean;
+  preset: PresetId;
+  forces: ForceParams;
+  classOverrides: Record<string, string>;
+}
+
+export type ClassEntryKind = 'flow' | 'anchor';
+
+export interface ClassPaletteEntry {
+  kind: ClassEntryKind;
+  cls: string;
+  rawName: string;
+  label: string;
+  color: string;
+  defaultColor: string;
+  isCustom: boolean;
+}
+
+export interface ResolvedClassPalette {
+  entries: ClassPaletteEntry[];
+  colorByKey: Record<string, string>;
+  defaultColorByKey: Record<string, string>;
+  labelByKey: Record<string, string>;
+}
+
+export type LegendLineKind = 'solid' | 'dashed' | 'bidir';
+
+export interface LegendLineItem {
+  kind: LegendLineKind;
+  label: string;
+}
+
+export interface LegendData {
+  lines: LegendLineItem[];
+  colors: ClassPaletteEntry[];
+  isEmpty: boolean;
+}
+
+export interface PaletteAndLegend {
+  palette: ResolvedClassPalette;
+  legend: LegendData;
+}
+
+export interface LoadOptions {
+  preservePositions?: boolean;
+  settleTicks?: number;
+  themeOverride?: ThemeId;
+  resetToDefaults?: boolean;
+  preset?: PresetId;
+  routing?: RoutingMode;
+}
+
+export interface LoadResponse {
+  metadata: GraphMetadata;
+  config: BebouDiagramConfig;
+  stalePins: PinnedNodePosition[];
+  palette: ResolvedClassPalette;
+  legend: LegendData;
+  pinnedCount: number;
+  pinnedIds: string[];
+  bounds: Bounds;
+  camera: Camera;
+  syntax: DiagramSyntax;
+  warnings: string[];
+}
+
+export interface RenderOptionsInput {
+  themeId?: ThemeId;
+  cardStyle?: NodeCardStyle;
+  showGrid?: boolean;
+  showLabels?: boolean;
+  showLegend?: boolean;
+  animateEdges?: boolean;
+  sketchMode?: boolean;
+  classOverrides?: Record<string, string>;
+}
+
+export interface ExportPngOptions {
+  scale?: number;
+  animateEdges?: boolean;
+  elapsedSec?: number;
+  width?: number;
+  height?: number;
+  camera?: Camera;
+}
+
+export interface PointerMoveResponse {
+  cursor: 'pointer' | 'grab' | 'grabbing';
+  dirty: boolean;
+  hoverNode: number | null;
+  hoverGroup: number | null;
+  dragging: boolean;
+}
+
+export interface PointerUpResponse {
+  dirty: boolean;
+  pinsChanged: boolean;
+  pinnedCount: number;
+  pinnedIds: string[];
+}
+
+export interface DoubleClickResponse {
+  toggled: boolean;
+  pinnedCount: number;
+  pinnedIds: string[];
+}
+
+export interface DiagramsStateSnapshot {
+  theme: ThemeId;
+  routing: RoutingMode;
   cardStyle: NodeCardStyle;
+  sketchMode: boolean;
   showGrid: boolean;
-  showLabels: boolean;
+  showEdgeLabels: boolean;
   showLegend: boolean;
   animateEdges: boolean;
-  sketchMode: boolean;
-  hoverNode: number;
-  hoverGroup: number;
-  elapsedSec: number;
-  classOverrides?: Record<string, string>;
-  classColors?: Record<string, string>;
-  onAssetLoad?: () => void;
+  nodeCount: number;
+  edgeCount: number;
+  groupCount: number;
+  pinnedCount: number;
+  pinnedIds: string[];
+}
+
+export interface DiagramsController {
+  ready: true;
+  load: (
+    source: string,
+    opts?: { preservePositions?: boolean; settleTicks?: number }
+  ) => Promise<GraphMetadata>;
+  setCamera: (cam: Partial<Camera>) => void;
+  fitView: (padding?: number) => void;
+  getCamera: () => Camera;
+  getBounds: () => Bounds | null;
+  setElapsed: (sec: number | null) => void;
+  renderFrame: (sec?: number) => void;
+  exportSVG: () => string;
+  exportPNGDataUrl: (opts?: ExportPngOptions) => string;
+  getState: () => DiagramsStateSnapshot;
+}
+
+declare global {
+  interface Window {
+    __diagrams?: DiagramsController;
+  }
 }
 
 export interface DiagramExample {

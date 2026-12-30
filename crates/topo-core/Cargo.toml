@@ -1,0 +1,19 @@
+[package]
+name = "topo-core"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Core pure-Rust diagram parser, force layout, edge router, themes, semantics, icons, sketch, and @bebou tag engine."
+
+[features]
+default = []
+bundled-fonts = []
+
+[dependencies]
+cosmic-text.workspace = true
+image.workspace = true
+resvg.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+tiny-skia.workspace = true
+wuff.workspace = true

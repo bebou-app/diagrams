@@ -1,0 +1,21 @@
+# @bebou routing: curved
+
+# Bidirectional, opposing A->B + B->A, and parallel multi-edges with distinct labels
+a: Node A { icon: k8s/pod; class: anchor }
+b: Node B { icon: k8s/pod }
+c: Node C { icon: aws/lambda }
+d: Node D { icon: aws/lambda }
+e: Node E { icon: gcp/gke }
+f: Node F { icon: aws/rds; shape: cylinder }
+
+a <-> b: Sync State { class: rpc }
+
+c -> d: Request v1 { class: network }
+d -> c: Response v1 { class: event }
+
+e -> f: Write TX { class: data }
+e -> f: Read Replica { style.stroke-dash: 4; class: query }
+e -> f: Health Ping { style.stroke-dash: 2; class: telemetry }
+
+b -> c: Forward { class: network }
+d -> e: Persist { class: data }

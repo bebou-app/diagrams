@@ -1,0 +1,28 @@
+C4Component
+  %% UML Component diagram with C4Component boundaries, artifacts, DB & queue
+  Component(gateway, "API Gateway", "edge-gw.oci")
+
+  Container_Boundary(checkout, "Checkout Subsystem") {
+    Component(cart_ctrl, "Cart Controller", "component")
+    Component(pricing, "Pricing Engine", "component")
+    Component(cart_wasm, "cart-rules.wasm", "artifact")
+    ComponentDb(orders_db, "Orders DB", "PostgreSQL")
+  }
+
+  Container_Boundary(payments, "Payments Subsystem") {
+    Component(pay_svc, "Payment Service", "component")
+    Component(psp_bin, "psp-adapter.oci", "artifact")
+    ComponentDb(ledger_db, "Ledger DB", "PostgreSQL")
+  }
+
+  ComponentQueue(bus, "Event Broker", "NATS JetStream")
+
+  Rel(gateway, cart_ctrl, "Submit cart", "api")
+  Rel(cart_ctrl, pricing, "Calculate total", "internal")
+  Rel(pricing, cart_wasm, "Eval rules", "wasm")
+  Rel(cart_ctrl, orders_db, "Persist order", "sql")
+  Rel(cart_ctrl, pay_svc, "Authorize", "grpc")
+  Rel(pay_svc, psp_bin, "Invoke adapter", "plugin")
+  Rel(pay_svc, ledger_db, "Write entry", "sql")
+  Rel(cart_ctrl, bus, "OrderPlaced", "event")
+  Rel(pay_svc, bus, "PaymentCaptured", "event")

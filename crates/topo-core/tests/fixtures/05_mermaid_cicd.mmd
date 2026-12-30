@@ -1,0 +1,37 @@
+flowchart LR
+  %% Native Mermaid flowchart with subgraphs, classDef & edge classes
+  dev["Developer Push"]:::anchor
+  subgraph ci ["CI Verification"]
+    lint["Static Lint"]
+    tests["Test Suite"]
+    scan["SBOM & Vuln Scan"]
+    reg[("OCI Registry")]
+  end
+  subgraph cd ["Progressive Rollout"]
+    staging["Staging Cluster"]
+    canary["Canary · 10%"]
+    prod["Production Fleet"]
+  end
+  obs["Metrics & Alerts"]
+
+  dev e1@-->|git tag| lint
+  lint e2@-->|pass| tests
+  tests e3@-->|sign image| reg
+  tests e4@-->|audit| scan
+  reg e5@-.->|deploy| staging
+  staging e6@-->|smoke ok| canary
+  canary e7@-->|promote| prod
+  canary e8@-.->|SLO burn| obs
+  prod e9@-.->|OTel traces| obs
+
+  classDef trigger stroke:#2563EB
+  classDef build stroke:#0D9488
+  classDef security stroke:#DC2626
+  classDef rollout stroke:#D97706
+  classDef telemetry stroke:#7C3AED
+
+  class e1 trigger
+  class e2,e3 build
+  class e4 security
+  class e5,e6,e7 rollout
+  class e8,e9 telemetry

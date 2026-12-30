@@ -1,0 +1,33 @@
+# @bebou theme: darkops
+# @bebou legend: on
+# @bebou routing: step
+# @bebou preset: flow
+
+# Autonomous AI engineering workflow using all 6 agent/* icons
+spec: Design Spec {
+  icon: agent/doc
+  class: anchor
+}
+
+orch: Orchestrator Agent {
+  icon: agent/bot
+  class: anchor
+}
+
+swarm: Execution Loop {
+  planner: Reasoning Planner { icon: agent/brain }
+  runner: Iterative Worker { icon: agent/loop }
+  verifier: QA Verifier { icon: agent/check }
+}
+
+repo: Git Workspace {
+  icon: agent/git
+}
+
+spec -> orch: Brief { class: planning }
+orch -> swarm.planner: Decompose { class: planning }
+swarm.planner -> swarm.runner: Tool Calls { class: execution }
+swarm.runner -> swarm.verifier: Diff & Tests { class: verification }
+swarm.verifier -> swarm.runner: Retry Fixes { style.stroke-dash: 4; class: feedback }
+swarm.verifier -> repo: Verified Patch { class: delivery }
+repo -> orch: PR Status { style.stroke-dash: 4; class: telemetry }

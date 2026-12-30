@@ -8,7 +8,7 @@ next-env.d.ts
 
 # wasm-pack output (rebuilt by npm run build:wasm)
 public/wasm/
-engine/target/
+/target/
 
 .DS_Store
 .env*

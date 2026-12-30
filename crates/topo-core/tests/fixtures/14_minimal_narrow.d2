@@ -1,0 +1,10 @@
+# Minimal 2-node diagram testing narrow-width >= 340px legend box expansion
+client: App Client {
+  icon: sec/user
+  class: anchor
+}
+api: Core API {
+  icon: k8s/pod
+}
+
+client -> api: HTTPS mTLS { class: network }

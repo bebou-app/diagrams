@@ -1,0 +1,41 @@
+classDiagram
+  %% UML Class diagram with stereotypes, compartments & markers
+  namespace Commerce {
+    class PaymentGateway {
+      <<interface>>
+      +charge(amount: Money) Receipt
+      +refund(txId: UUID) bool
+    }
+    class StripeGateway {
+      -apiKey: string
+      +charge(amount: Money) Receipt
+      +refund(txId: UUID) bool
+    }
+    class Order {
+      +id: UUID
+      +status: OrderStatus
+      +total() Money
+      +confirm() void
+    }
+    class LineItem {
+      +sku: string
+      +qty: int
+      +unitPrice: Money
+    }
+  }
+  class BaseEntity {
+    <<abstract>>
+    +id: UUID
+    +createdAt: Timestamp
+  }
+  class Customer {
+    +email: string
+    +tier: Tier
+  }
+
+  Order --|> BaseEntity : extends
+  Customer --|> BaseEntity : extends
+  StripeGateway ..|> PaymentGateway : implements
+  Order "1" *-- "1..*" LineItem : contains
+  Customer "1" o-- "0..*" Order : places
+  Order ..> PaymentGateway : settles via

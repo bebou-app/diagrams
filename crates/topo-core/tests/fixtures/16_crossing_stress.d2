@@ -1,0 +1,31 @@
+# @bebou preset: flow
+# @bebou routing: step
+
+# Layered DAG with diamonds & bipartite cross-layer stressing crossing minimization
+src1: Source A { icon: k8s/ingress; class: anchor }
+src2: Source B { icon: k8s/ingress; class: anchor }
+src3: Source C { icon: k8s/ingress; class: anchor }
+
+mid1: Router 1 { icon: net/router }
+mid2: Router 2 { icon: net/router }
+mid3: Router 3 { icon: net/router }
+
+sink1: Sink X { icon: aws/rds; shape: cylinder }
+sink2: Sink Y { icon: aws/s3; shape: cylinder }
+sink3: Sink Z { icon: gcp/bigquery; shape: cylinder }
+
+src1 -> mid1: A1 { class: network }
+src1 -> mid2: A2 { class: network }
+src2 -> mid1: B1 { class: data }
+src2 -> mid2: B2 { class: data }
+src2 -> mid3: B3 { class: data }
+src3 -> mid2: C2 { class: event }
+src3 -> mid3: C3 { class: event }
+
+mid1 -> sink1: M1X { class: network }
+mid1 -> sink2: M1Y { class: event }
+mid2 -> sink1: M2X { class: data }
+mid2 -> sink2: M2Y { class: data }
+mid2 -> sink3: M2Z { class: event }
+mid3 -> sink2: M3Y { class: network }
+mid3 -> sink3: M3Z { class: data }
