@@ -11,6 +11,7 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use serde::Serialize;
 use tiny_skia::Pixmap;
 use topo_core::camera::FitCameraOptions;
+use topo_core::cognitive::CognitiveLoadReport;
 use topo_core::engine::{DiagramEngine, ExportPngOptions, ExportSceneOptions, LoadOptions};
 use topo_core::fonts::FontRegistry;
 use topo_core::pdf::build_pdf_bytes;
@@ -117,6 +118,8 @@ struct MetricsReport {
     all_intra: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cognitive: Option<CognitiveLoadReport>,
 }
 
 fn parse_size(size_str: &str) -> Result<(u32, u32), String> {
@@ -315,6 +318,7 @@ fn run() -> Result<ExitCode, String> {
                     encoder: Some(stats.encoder_name),
                     all_intra: Some(cli.all_intra),
                     stages: Some(stats.stage_count),
+                    cognitive: None,
                 },
                 cli.print_url,
             )?;
@@ -338,6 +342,11 @@ fn run() -> Result<ExitCode, String> {
     let (graph, layout, _, _) = engine.inspect();
     let crossings = layout.straight_crossing_count(graph);
     let bends = count_ortho_bends(&engine);
+    let cognitive = if cli.metrics_json {
+        Some(engine.cognitive_load())
+    } else {
+        None
+    };
 
     match ext.as_str() {
         "svg" => {
@@ -370,6 +379,7 @@ fn run() -> Result<ExitCode, String> {
                         encoder: None,
                         all_intra: None,
                         stages: None,
+                        cognitive,
                     },
                     cli.print_url,
                 )?;
@@ -439,6 +449,7 @@ fn run() -> Result<ExitCode, String> {
                         encoder: None,
                         all_intra: None,
                         stages: None,
+                        cognitive,
                     },
                     cli.print_url,
                 )?;
@@ -518,6 +529,7 @@ fn run() -> Result<ExitCode, String> {
                         encoder: None,
                         all_intra: None,
                         stages: None,
+                        cognitive,
                     },
                     cli.print_url,
                 )?;

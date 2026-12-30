@@ -1491,10 +1491,10 @@ fn compute_hierarchical_compound_seeds(
         }
     }
 
-    let mut group_inner_gaps = vec![(zone_gap * 0.85).max(46.0); g];
+    let mut group_inner_gaps = vec![(zone_gap * 0.92).max(58.0); g];
     for gi in 0..g {
         let t = group_internal_cross[gi] as f32;
-        group_inner_gaps[gi] = zone_gap.max(50.0 + (t * 4.2).min(64.0));
+        group_inner_gaps[gi] = zone_gap.max(60.0 + (t * 5.8).min(88.0));
     }
 
     // Per-group local leaf positions relative to group center (0, 0), and packed (width, height)
@@ -1575,11 +1575,11 @@ fn compute_hierarchical_compound_seeds(
         };
         let rows = k.div_ceil(cols);
 
-        // Give labeled internal edges enough inline corridor width so pills sit on wires with zero leader!
-        let base_gx = if has_labeled_internal { 60.0f32 } else { 44.0f32 };
-        let base_gy = if has_labeled_internal { 46.0f32 } else { 38.0f32 };
-        let gx = if avg_deg >= 4.5 { base_gx.max(66.0) } else { base_gx };
-        let gy = if avg_deg >= 4.5 { base_gy.max(52.0) } else { base_gy };
+        // Give labeled & high-degree internal corridors enough width for 2+ tracks and pills without canvas sprawl.
+        let base_gx = if has_labeled_internal { 72.0f32 } else { 56.0f32 };
+        let base_gy = if has_labeled_internal { 58.0f32 } else { 46.0f32 };
+        let gx = if avg_deg >= 4.5 { base_gx.max(80.0) } else { base_gx };
+        let gy = if avg_deg >= 4.5 { base_gy.max(64.0) } else { base_gy };
 
         let mut col_w = vec![0.0f32; cols];
         let mut row_h = vec![0.0f32; rows];
@@ -1621,9 +1621,9 @@ fn compute_hierarchical_compound_seeds(
     for gi in 0..g {
         let grp = &graph.groups[gi];
         let (pad_x, pad_top, pad_bottom) = if grp.depth == 0 {
-            (34.0f32, 60.0f32, 32.0f32)
+            (36.0f32, 60.0f32, 34.0f32)
         } else {
-            (26.0f32, 48.0f32, 26.0f32)
+            (28.0f32, 54.0f32, 30.0f32)
         };
 
         let (inner_w, inner_h, mut offs) = if grp.child_groups.is_empty() {
@@ -1803,7 +1803,6 @@ fn compute_hierarchical_compound_seeds(
 
     let r_cnt = roots.len().max(1);
     let mut r_aff = vec![vec![0usize; r_cnt]; r_cnt];
-    let mut total_cross_root = 0usize;
     for i in 0..roots.len() {
         for j in (i + 1)..roots.len() {
             let t = match (roots[i].rg, roots[j].rg) {
@@ -1815,14 +1814,19 @@ fn compute_hierarchical_compound_seeds(
             };
             r_aff[i][j] = t;
             r_aff[j][i] = t;
-            total_cross_root += t;
         }
     }
 
-    // Traffic-proportional highway corridors between root domains (wide enough for 6-12 parallel wires + labels!)
-    let avg_seam = (total_cross_root as f32) / (r_cnt as f32).max(1.0);
-    let macro_gap_x = zone_gap.max(78.0 + (avg_seam * 5.5).min(72.0));
-    let macro_gap_y = zone_gap.max(88.0 + (avg_seam * 6.5).min(80.0));
+    // Scale inter-root highway corridors by the busiest seam, capped tightly to preserve readable density & ~1.5 aspect.
+    let busiest_seam = r_aff
+        .iter()
+        .flat_map(|row| row.iter())
+        .copied()
+        .max()
+        .unwrap_or(0) as f32;
+    let seam_gap = (82.0 + busiest_seam * 11.0).clamp(90.0, 172.0);
+    let macro_gap_x = zone_gap.max(seam_gap + 14.0);
+    let macro_gap_y = zone_gap.max(seam_gap - 6.0);
     let root_corridor_gap = macro_gap_x.min(macro_gap_y);
 
     let r_dims: Vec<(f32, f32)> = roots.iter().map(|r| (r.w, r.h)).collect();

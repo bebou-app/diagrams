@@ -183,8 +183,8 @@ pub fn solve_labels(
         let mut best_anchor = (0.0f32, 0.0f32);
 
         let area_w = if prev_lp.is_some() { 0.25 } else { 60.0 };
-        let border_pen = if prev_lp.is_some() { 18.0 } else { 2200.0 };
-        let cross_pen = if prev_lp.is_some() { 16.0 } else { 1100.0 };
+        let border_pen = if prev_lp.is_some() { 18.0 } else { 3600.0 };
+        let cross_pen = if prev_lp.is_some() { 16.0 } else { 1400.0 };
         let pill_pad_x = if prev_lp.is_none() { 8.5 } else { 7.0 };
         let pill_pad_y = if prev_lp.is_none() { 6.5 } else { 5.5 };
         let sp_pt = edge.samples.first().copied().unwrap_or((0.0, 0.0));
@@ -230,6 +230,16 @@ pub fn solve_labels(
                         penalty_sum += 14_000.0;
                     }
                 }
+                // Strongly discourage detached pills with long leader lines (> 28 / > 48 px).
+                let ldx = (rect.min_x - anchor.0).max(0.0).max(anchor.0 - rect.max_x);
+                let ldy = (rect.min_y - anchor.1).max(0.0).max(anchor.1 - rect.max_y);
+                let leader_len = (ldx * ldx + ldy * ldy).sqrt();
+                if leader_len > 28.0 {
+                    penalty_sum += (leader_len - 28.0) * 14.0;
+                    if leader_len > 48.0 {
+                        penalty_sum += 1200.0;
+                    }
+                }
             }
             // Skip soft crossing scans if hard overlaps already doom this candidate vs cur_best
             if penalty_sum >= 14_000.0 && cur_best < 13_000.0 {
@@ -242,24 +252,50 @@ pub fn solve_labels(
                     penalty_sum += 180.0;
                 }
             }
-            let border_rect = if prev_lp.is_none() { rect.expand(6.0, 5.0) } else { rect };
+            let border_rect = if prev_lp.is_none() { rect.expand(10.0, 10.0) } else { rect };
             for &gb in groups {
                 if gb.width() > 0.0 && border_rect.intersects(&gb) && rect_crosses_border(border_rect, gb) {
                     penalty_sum += border_pen;
                 }
             }
-            let wire_rect = if prev_lp.is_none() { rect.expand(3.0, 2.5) } else { rect };
+            // Guard non-owner wires with an 8px+ halo (matching the CLI owner-ambiguity band)
+            // so pills stay unequivocally anchored to their own wire.
+            let owner_gap_est = if prev_lp.is_none() {
+                let dx_a = (rect.min_x - anchor.0).max(0.0).max(anchor.0 - rect.max_x);
+                let dy_a = (rect.min_y - anchor.1).max(0.0).max(anchor.1 - rect.max_y);
+                (dx_a * dx_a + dy_a * dy_a).sqrt().min(10.0)
+            } else {
+                0.0
+            };
+            let wire_rect = if prev_lp.is_none() {
+                rect.expand(8.0 + owner_gap_est * 0.6, 8.0 + owner_gap_est * 0.6)
+            } else {
+                rect
+            };
+            let tight_wire_rect = if prev_lp.is_none() { rect.expand(3.0, 2.5) } else { rect };
             if let Some(sub) = edges_sub {
                 for &oj in sub {
                     let other = &routed[oj];
                     if other.bounds.intersects(&wire_rect) && edge_crosses_rect(other, wire_rect) {
                         penalty_sum += cross_pen;
+                        if prev_lp.is_none()
+                            && other.bounds.intersects(&tight_wire_rect)
+                            && edge_crosses_rect(other, tight_wire_rect)
+                        {
+                            penalty_sum += cross_pen;
+                        }
                     }
                 }
             } else {
                 for (oj, other) in routed.iter().enumerate() {
                     if oj != ei && other.bounds.intersects(&wire_rect) && edge_crosses_rect(other, wire_rect) {
                         penalty_sum += cross_pen;
+                        if prev_lp.is_none()
+                            && other.bounds.intersects(&tight_wire_rect)
+                            && edge_crosses_rect(other, tight_wire_rect)
+                        {
+                            penalty_sum += cross_pen;
+                        }
                     }
                 }
             }

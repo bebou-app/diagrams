@@ -16,8 +16,9 @@ use crate::bebou_tags::{
 use crate::camera::{
     Camera, FitCameraOptions, HitTarget, compute_fit_camera, hit_test, screen_to_world, zoom_at,
 };
+use crate::cognitive::{CognitiveLoadReport, analyze_cognitive_load};
 use crate::fonts::FontRegistry;
-use crate::ir::{FlowAxis, GraphIR, LayoutConfig, NodeCardStyle, RoutingMode};
+use crate::ir::{FlowAxis, GraphIR, LayoutConfig, NodeCardStyle, Rect, RoutingMode};
 use crate::labels::{LabelPlacement, solve_labels};
 use crate::layout::LayoutState;
 use crate::parse_source;
@@ -951,6 +952,16 @@ impl DiagramEngine {
 
     pub fn inspect(&self) -> (&GraphIR, &LayoutState, &[RoutedEdge], &[LabelPlacement]) {
         (&self.graph, &self.layout, &self.routed, &self.labels)
+    }
+
+    pub fn cognitive_load(&self) -> CognitiveLoadReport {
+        let bounds = Rect::new(
+            self.bounds[0],
+            self.bounds[1],
+            self.bounds[2],
+            self.bounds[3],
+        );
+        analyze_cognitive_load(&self.graph, &self.layout, &self.routed, &self.labels, &bounds)
     }
 
     fn refresh_routes_and_bounds(&mut self, smooth_labels: bool) {

@@ -6,6 +6,7 @@
 
 pub mod bebou_tags;
 pub mod camera;
+pub mod cognitive;
 pub mod d2;
 pub mod engine;
 pub mod fonts;
