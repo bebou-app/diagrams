@@ -4,6 +4,29 @@ All notable changes to Diagrams (`diagrams.bebou.app`) are documented in this fi
 
 ## [Unreleased]
 
+## [0.4.0]
+
+### Added
+- U-turn & superlinear per-edge bend penalties (`crates/topo-core/src/cognitive.rs`): `u_turn_count` (consecutive same-sign 90° turns forming 180° U-hooks) and `superlinear_bend_penalty` (`Σ max(0, bends - 2)^1.6 / N`) wired into `CognitiveLoadReport`, `EdgeBottleneck`, and `route_cognitive_penalty`, plus 2 deterministic unit tests (`u_turn_scores_strictly_worse_than_z_step`, `superlinear_concentrated_bends_score_worse_than_balanced`).
+- Visual declutter & progressive-disclosure modes (`scene.rs`, `svg.rs`, `render.rs`, `engine.rs`, `bebou-diagrams` CLI):
+  - Dedicated `topo-edge-jumps` pass rendering 90° orthogonal line-jump hop arcs (background gap + semicircular bridge arc) identically in SVG and `tiny-skia`.
+  - Three-tier edge stroke weight & opacity hierarchy across cross-zone, intra-group, and muted edges.
+  - CLI flags `--minimal-cards`, `--collapse-labels` (merges identical sibling fan-in badges as `label (×N)`), `--focus <CLASS_OR_GROUP>` (dims non-matching elements to `0.15` opacity), and `--detail macro` (collapses nested compounds to top-level C4/executive groups), plus 5 integration tests in `crates/topo-cli/tests/cli_integration.rs`.
+
+### Changed
+- Bend reduction, hub fan-out balancing, stub clearance & box padding (`layout.rs`, `router.rs`, `labels.rs`):
+  - Enforced minimum `22 px` orthogonal port stub before the first/last bend on cold renders and dogleg collapses so arrowheads never overlap corners.
+  - Raised cold orthogonal edge-to-non-endpoint-box clearance (`node_pad 14.0`, `fast_tight_pad 12.5`, `fast_loose_pad 16.0`, `astar_tight_pad 6.0`, `wide_lanes` nudge `10.0`) while keeping warm interactive drags on tight hysteresis pads with zero reversals.
+  - Activated hub congestion balancing (`<= 4` ports/face cap) on both large graphs (`n > 20`) and high-degree star hubs (`max_node_deg >= 8`), plus cold post-pack lane alignment (`n >= 12`), direct 0-bend straight / 1-bend L-shape candidates, multi-face L/U-turn re-siding, stronger `collapse_ortho_doglegs` (6 passes, spans `[6, 5, 4, 3]`), and `+240` A* U-turn turn penalties.
+  - Expanded bend-aware group sizing (hub gutters `96×74`, extra `22×18`, pads `44/66/42` depth-0 / `36/58/38` depth-1+) and cold label border-straddle guard (`4800` penalty, `12 px` pad).
+
+### Benchmarks
+- Public fixture cognitive-load deltas (`v0.3.0 → v0.4.0`, **18 / 19** fixtures in `Airy` band, `0` collinear overlaps across **19 / 19** fixtures):
+  - `10_high_classes_24.d2`: `CLI 17.1 (Airy)` (`8` crossings, `2.50` bends/e, `min_gap 14.4 px`, `close18 3.1%`), down from `38.7 (Moderate)` before high-degree hub balancing.
+  - `19_ecosystem_scale_stress.d2`: `CLI 37.3 → 32.7 (Clean)`, `bends 192 → 146` (`2.18/e`), `collinear = 0`, `maxPortsOnFace = 4`.
+  - `13_large_mesh_60.d2`: `CLI 11.0 → 7.5 (Airy)`, `close18 0.0%`, `min_gap 18.4 px`.
+  - `03_k8s_mesh.d2`: `CLI 17.1 → 13.4 (Airy)`, `close18 0.0%`, `min_gap 18.4 px`.
+
 ## [0.3.0]
 
 ### Added

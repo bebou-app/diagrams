@@ -329,3 +329,203 @@ fn theme_darkops_fallback_applies() {
         "expected darkops dark background #0E1117, got: {first_rect}"
     );
 }
+
+#[test]
+fn minimal_cards_suppresses_generic_subtitles_keeps_stereotypes() {
+    let tmp = TempDir::new("minimal_cards");
+    let input = tmp.join("cards.d2");
+    fs::write(
+        &input,
+        r#"
+doc_node: Spec Doc { icon: agent/doc }
+custom_node: Auth API { shape: component; stereotype: "gateway" }
+doc_node -> custom_node: calls
+"#,
+    )
+    .expect("write d2");
+
+    let full_svg = tmp.join("full.svg");
+    let min_svg = tmp.join("min.svg");
+    let r_full = run_cli(&[input.to_str().unwrap(), "--out", full_svg.to_str().unwrap()]);
+    assert!(r_full.status.success(), "{}", String::from_utf8_lossy(&r_full.stderr));
+    let r_min = run_cli(&[
+        input.to_str().unwrap(),
+        "--out",
+        min_svg.to_str().unwrap(),
+        "--minimal-cards",
+    ]);
+    assert!(r_min.status.success(), "{}", String::from_utf8_lossy(&r_min.stderr));
+
+    let full = fs::read_to_string(&full_svg).expect("read full svg");
+    let min = fs::read_to_string(&min_svg).expect("read min svg");
+    assert!(full.contains("Agent · doc"), "expected default subtitle in full SVG");
+    assert!(!min.contains("Agent · doc"), "expected generic subtitle suppressed in minimal SVG");
+    assert!(min.contains("Spec Doc"), "title must remain");
+    assert!(min.contains("Auth API"), "title must remain");
+    assert!(min.contains("«gateway»"), "custom stereotype must remain");
+}
+
+#[test]
+fn focus_dims_non_matching_class_and_group_elements() {
+    let tmp = TempDir::new("focus");
+    let input = tmp.join("focus.d2");
+    fs::write(
+        &input,
+        r##"
+classes: {
+  delegates: { stroke: "#2563EB" }
+  symlink: { stroke: "#64748B" }
+}
+alpha: "Alpha Group" {
+  a1: Agent A
+  a2: Agent B
+  a1 -> a2: task { class: delegates }
+}
+beta: "Beta Group" {
+  b1: Worker X
+  b2: Worker Y
+  b1 -> b2: link { class: symlink; style.stroke-dash: 4 }
+}
+"##,
+    )
+    .expect("write d2");
+
+    let by_class_svg = tmp.join("focus_class.svg");
+    let r1 = run_cli(&[
+        input.to_str().unwrap(),
+        "--out",
+        by_class_svg.to_str().unwrap(),
+        "--focus",
+        "delegates",
+    ]);
+    assert!(r1.status.success(), "{}", String::from_utf8_lossy(&r1.stderr));
+    let s1 = fs::read_to_string(&by_class_svg).expect("read focus class svg");
+    assert!(
+        s1.contains(r#"opacity="0.15""#),
+        "expected non-matching elements dimmed to opacity=0.15"
+    );
+    assert!(s1.contains("Agent A") && s1.contains("task"));
+
+    let by_group_svg = tmp.join("focus_group.svg");
+    let r2 = run_cli(&[
+        input.to_str().unwrap(),
+        "--out",
+        by_group_svg.to_str().unwrap(),
+        "--focus",
+        "beta",
+    ]);
+    assert!(r2.status.success(), "{}", String::from_utf8_lossy(&r2.stderr));
+    let s2 = fs::read_to_string(&by_group_svg).expect("read focus group svg");
+    assert!(
+        s2.contains(r#"opacity="0.15""#),
+        "expected non-matching alpha group dimmed to opacity=0.15"
+    );
+    assert!(s2.contains("Worker X") && s2.contains("Worker Y"));
+}
+
+#[test]
+fn detail_macro_collapses_groups_and_aggregates_edges() {
+    let tmp = TempDir::new("macro");
+    let fixture = fixture_path("01_multi_cloud.d2");
+    let full_svg = tmp.join("full.svg");
+    let macro_svg = tmp.join("macro.svg");
+
+    let r_full = run_cli(&[
+        fixture.to_str().unwrap(),
+        "--out",
+        full_svg.to_str().unwrap(),
+        "--metrics-json",
+    ]);
+    assert!(r_full.status.success(), "{}", String::from_utf8_lossy(&r_full.stderr));
+    let m_full: Value = serde_json::from_slice(&r_full.stdout).expect("parse full metrics");
+
+    let r_macro = run_cli(&[
+        fixture.to_str().unwrap(),
+        "--out",
+        macro_svg.to_str().unwrap(),
+        "--detail",
+        "macro",
+        "--metrics-json",
+    ]);
+    assert!(r_macro.status.success(), "{}", String::from_utf8_lossy(&r_macro.stderr));
+    let m_macro: Value = serde_json::from_slice(&r_macro.stdout).expect("parse macro metrics");
+
+    assert_eq!(m_macro["groups"].as_u64().unwrap(), 0, "macro view must collapse groups");
+    assert!(
+        m_macro["nodes"].as_u64().unwrap() < m_full["nodes"].as_u64().unwrap(),
+        "macro view must have fewer nodes than full view"
+    );
+    assert!(
+        m_macro["edges"].as_u64().unwrap() <= m_full["edges"].as_u64().unwrap(),
+        "macro view must aggregate edges"
+    );
+    let svg = fs::read_to_string(&macro_svg).expect("read macro svg");
+    assert!(svg.contains("node"), "macro summary cards must display node counts");
+}
+
+#[test]
+fn collapse_labels_consolidates_repeated_sibling_fan_in() {
+    let tmp = TempDir::new("collapse_labels");
+    let input = tmp.join("fanin.d2");
+    fs::write(
+        &input,
+        r#"
+s1: Repo 1
+s2: Repo 2
+s3: Repo 3
+s4: Repo 4
+ci: Deploy Hub
+s1 -> ci: deploy.yml
+s2 -> ci: deploy.yml
+s3 -> ci: deploy.yml
+s4 -> ci: deploy.yml
+"#,
+    )
+    .expect("write d2");
+
+    let raw_svg = tmp.join("raw.svg");
+    let col_svg = tmp.join("collapsed.svg");
+    let r_raw = run_cli(&[input.to_str().unwrap(), "--out", raw_svg.to_str().unwrap()]);
+    assert!(r_raw.status.success(), "{}", String::from_utf8_lossy(&r_raw.stderr));
+    let r_col = run_cli(&[
+        input.to_str().unwrap(),
+        "--out",
+        col_svg.to_str().unwrap(),
+        "--collapse-labels",
+    ]);
+    assert!(r_col.status.success(), "{}", String::from_utf8_lossy(&r_col.stderr));
+
+    let raw = fs::read_to_string(&raw_svg).expect("read raw svg");
+    let col = fs::read_to_string(&col_svg).expect("read collapsed svg");
+    assert_eq!(raw.matches(">deploy.yml<").count(), 4, "expected 4 duplicate labels without flag");
+    assert!(col.contains("deploy.yml (×4)"), "expected consolidated badge with (×4)");
+    assert_eq!(col.matches("deploy.yml").count(), 1, "expected only 1 deploy.yml label pill");
+}
+
+#[test]
+fn line_jump_hop_arcs_rendered_in_svg_and_png() {
+    let tmp = TempDir::new("jumps");
+    let fixture = fixture_path("16_crossing_stress.d2");
+    let svg_out = tmp.join("cross.svg");
+    let png_out = tmp.join("cross.png");
+
+    let r_svg = run_cli(&[fixture.to_str().unwrap(), "--out", svg_out.to_str().unwrap()]);
+    assert!(r_svg.status.success(), "{}", String::from_utf8_lossy(&r_svg.stderr));
+    let svg = fs::read_to_string(&svg_out).expect("read svg");
+    assert!(
+        svg.contains(r#"class="topo-edge-jumps""#) && svg.contains("A6.0 6.0 0 0 1"),
+        "expected line-jump hop arcs in SVG for 16_crossing_stress.d2"
+    );
+
+    let r_png = run_cli(&[
+        fixture.to_str().unwrap(),
+        "--out",
+        png_out.to_str().unwrap(),
+        "--scale",
+        "1",
+    ]);
+    assert!(r_png.status.success(), "{}", String::from_utf8_lossy(&r_png.stderr));
+    let png_bytes = fs::read(&png_out).expect("read png");
+    let img = image::load_from_memory(&png_bytes).expect("decode png");
+    assert!(img.width() > 200 && img.height() > 150);
+}

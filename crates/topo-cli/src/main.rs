@@ -37,6 +37,12 @@ impl From<EncoderArg> for EncoderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum DetailArg {
+    Full,
+    Macro,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "bebou-diagrams",
@@ -89,6 +95,22 @@ struct Cli {
     /// Print JSON render/layout metrics summary
     #[arg(long)]
     metrics_json: bool,
+
+    /// Hide redundant generic card subtitles (keeps titles, custom stereotypes, and UML class members)
+    #[arg(long)]
+    minimal_cards: bool,
+
+    /// Consolidate repeated identical sibling fan-in edge labels (>= 3 edges to same target) into one badge
+    #[arg(long)]
+    collapse_labels: bool,
+
+    /// Highlight matching class name or group ID/label substring; dim everything else to 0.15 opacity
+    #[arg(long, value_name = "CLASS_OR_GROUP")]
+    focus: Option<String>,
+
+    /// Diagram detail level (full or C4/executive macro summary)
+    #[arg(long, value_enum, default_value_t = DetailArg::Full)]
+    detail: DetailArg,
 }
 
 #[derive(Debug, Serialize)]
@@ -329,15 +351,21 @@ fn run() -> Result<ExitCode, String> {
     // Single-shot SVG / PNG / PDF render.
     let t0 = Instant::now();
     let mut engine = DiagramEngine::with_fonts(FontRegistry::with_bundled_fonts());
-    let load_res = engine.load_source(
-        &primary_source,
-        LoadOptions {
-            preserve_positions: false,
-            theme_override,
-            reset_to_defaults: true,
-            settle_ticks: None,
-        },
-    );
+    let mut ro = engine.render_options().clone();
+    ro.minimal_cards = cli.minimal_cards;
+    ro.collapse_labels = cli.collapse_labels;
+    ro.focus = cli.focus.clone();
+    engine.set_render_options(ro);
+    let load_opts = LoadOptions {
+        preserve_positions: false,
+        theme_override,
+        reset_to_defaults: true,
+        settle_ticks: None,
+    };
+    let load_res = match cli.detail {
+        DetailArg::Full => engine.load_source(&primary_source, load_opts),
+        DetailArg::Macro => engine.load_macro_source(&primary_source, load_opts),
+    };
 
     let (graph, layout, _, _) = engine.inspect();
     let crossings = layout.straight_crossing_count(graph);

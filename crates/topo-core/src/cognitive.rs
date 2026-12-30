@@ -80,6 +80,7 @@ pub struct EdgeBottleneck {
     pub label: String,
     pub crossings: usize,
     pub bends: usize,
+    pub u_turn_count: usize,
     pub close_parallel_len_18: f32,
     pub border_hug_len: f32,
     pub near_node_len: f32,
@@ -124,6 +125,8 @@ pub struct CognitiveLoadReport {
     pub total_bends: usize,
     pub bends_per_edge: f32,
     pub max_bends_on_edge: usize,
+    pub u_turn_count: usize,
+    pub superlinear_bend_penalty: f32,
     pub mean_detour_ratio: f32,
     pub micro_jog_count: usize,
     pub min_port_pitch_px: Option<f32>,
@@ -144,12 +147,59 @@ pub struct CognitiveLoadReport {
     pub top_bottleneck_edges: Vec<EdgeBottleneck>,
 }
 
+/// Count consecutive pairs of orthogonal 90° turns rotating in the same direction
+/// (forming a 180° U-hook/reversal rather than an S/Z step bend).
+#[inline]
+pub fn count_ortho_u_turns(pts: &[(f32, f32)]) -> usize {
+    if pts.len() < 4 {
+        return 0;
+    }
+    // Extract non-degenerate segment direction vectors first so duplicate/micro points don't hide turns.
+    let mut dirs: Vec<(f32, f32)> = Vec::with_capacity(pts.len() - 1);
+    for w in pts.windows(2) {
+        let dx = w[1].0 - w[0].0;
+        let dy = w[1].1 - w[0].1;
+        if dx.abs() + dy.abs() <= 1e-3 {
+            continue;
+        }
+        let dir = if dx.abs() >= dy.abs() {
+            (dx.signum(), 0.0)
+        } else {
+            (0.0, dy.signum())
+        };
+        if dirs.last().copied() != Some(dir) {
+            dirs.push(dir);
+        }
+    }
+    let mut u_turns = 0usize;
+    for w in dirs.windows(3) {
+        let c1 = w[0].0 * w[1].1 - w[0].1 * w[1].0;
+        let c2 = w[1].0 * w[2].1 - w[1].1 * w[2].0;
+        if c1 * c2 > 0.5 {
+            u_turns += 1;
+        }
+    }
+    u_turns
+}
+
+/// Non-linear excess bend penalty per edge: `max(0, bends - 2)^1.6`.
+#[inline]
+pub fn superlinear_bend_term(bends: usize) -> f32 {
+    let excess = bends.saturating_sub(2) as f32;
+    if excess <= 0.0 {
+        0.0
+    } else {
+        excess.powf(1.6)
+    }
+}
+
 /// Integer-scale relative penalties matching the spec for A* / rip-up-and-reroute loops.
 #[inline]
 pub fn route_cognitive_penalty(
     length_px: f32,
     crossings: usize,
     bends: usize,
+    u_turns: usize,
     close_parallel_len_18: f32,
     marginal_parallel_len_26: f32,
     near_node_len: f32,
@@ -157,10 +207,12 @@ pub fn route_cognitive_penalty(
     micro_jogs: usize,
     is_compound: bool,
 ) -> f32 {
-    let cross_w = if is_compound { 900.0 } else { 650.0 };
+    let cross_w = if is_compound { 1250.0 } else { 650.0 };
     length_px
         + crossings as f32 * cross_w
-        + bends as f32 * 90.0
+        + bends as f32 * 135.0
+        + superlinear_bend_term(bends) * 95.0
+        + u_turns as f32 * 220.0
         + close_parallel_len_18 * 8.0
         + marginal_parallel_len_26 * 2.0
         + near_node_len * 3.0
@@ -832,9 +884,12 @@ pub fn analyze_cognitive_load(
 
     // 4. Bends & continuity sub-score.
     let mut edge_bends = vec![0usize; geoms.len()];
+    let mut edge_u_turns = vec![0usize; geoms.len()];
     let mut edge_micro_jogs = vec![0usize; geoms.len()];
     let mut total_bends = 0usize;
     let mut max_bends_on_edge = 0usize;
+    let mut u_turn_count = 0usize;
+    let mut superlinear_sum = 0.0f32;
     let mut micro_jog_count = 0usize;
     let mut detour_sum = 0.0f32;
 
@@ -842,6 +897,7 @@ pub fn analyze_cognitive_load(
         let eg = &geoms[i];
         let eb = if r.is_ortho {
             let b = r.control_pts.len().saturating_sub(2);
+            edge_u_turns[i] = count_ortho_u_turns(&r.control_pts);
             // Interior ortho segments: index 1..=(control_pts.len() - 3)
             if r.control_pts.len() >= 4 {
                 for si in 1..=(r.control_pts.len() - 3) {
@@ -870,6 +926,8 @@ pub fn analyze_cognitive_load(
         edge_bends[i] = eb;
         total_bends += eb;
         max_bends_on_edge = max_bends_on_edge.max(eb);
+        u_turn_count += edge_u_turns[i];
+        superlinear_sum += superlinear_bend_term(eb);
         micro_jog_count += edge_micro_jogs[i];
 
         let manhattan = ((eg.tp.0 - eg.sp.0).abs() + (eg.tp.1 - eg.sp.1).abs()).max(24.0);
@@ -882,17 +940,28 @@ pub fn analyze_cognitive_load(
     } else {
         0.0
     };
+    let superlinear_bend_penalty = if r_cnt > 0 {
+        superlinear_sum / r_cnt as f32
+    } else {
+        0.0
+    };
     let mean_detour_ratio = if r_cnt > 0 {
         detour_sum / r_cnt as f32
     } else {
         1.0
     };
     let avg_bend_pen = clamp01((bends_per_edge - 1.0) / 3.0);
-    let max_bend_pen = clamp01(max_bends_on_edge.saturating_sub(3) as f32 / 5.0);
+    let super_pen = clamp01(superlinear_bend_penalty / 5.5);
+    let uturn_pen = clamp01(u_turn_count as f32 / (r_cnt.max(1) as f32 * 0.75));
     let detour_pen = clamp01((mean_detour_ratio - 1.08) / 0.80);
     let jog_pen = clamp01(micro_jog_count as f32 / e_count.max(1) as f32);
-    let bends =
-        clamp01(0.35 * avg_bend_pen + 0.20 * max_bend_pen + 0.25 * detour_pen + 0.20 * jog_pen);
+    let bends = clamp01(
+        0.25 * avg_bend_pen
+            + 0.25 * super_pen
+            + 0.20 * uturn_pen
+            + 0.15 * detour_pen
+            + 0.15 * jog_pen,
+    );
 
     // 5. Hub port crowding.
     let mut face_ports: HashMap<(usize, u8), Vec<f32>> = HashMap::new();
@@ -1120,6 +1189,7 @@ pub fn analyze_cognitive_load(
                 0.0,
                 edge_cross_count[i],
                 edge_bends[i],
+                edge_u_turns[i],
                 edge_close_len_18[i],
                 0.0,
                 edge_near_node_len[i],
@@ -1149,6 +1219,7 @@ pub fn analyze_cognitive_load(
                 label,
                 crossings: edge_cross_count[i],
                 bends: edge_bends[i],
+                u_turn_count: edge_u_turns[i],
                 close_parallel_len_18: edge_close_len_18[i],
                 border_hug_len: edge_border_hug_len[i],
                 near_node_len: edge_near_node_len[i],
@@ -1194,6 +1265,8 @@ pub fn analyze_cognitive_load(
         total_bends,
         bends_per_edge,
         max_bends_on_edge,
+        u_turn_count,
+        superlinear_bend_penalty,
         mean_detour_ratio,
         micro_jog_count,
         min_port_pitch_px,
@@ -1616,5 +1689,132 @@ mod tests {
         assert!(r_zigzag.total_bends >= 6);
         assert!(r_zigzag.micro_jog_count >= 3);
         assert_eq!(r_straight.micro_jog_count, 0);
+    }
+
+    #[test]
+    fn u_turn_scores_strictly_worse_than_z_step() {
+        let g = make_graph(2, vec![(0, 1, "")], Vec::new());
+        let l = make_layout(
+            &[(0.0, 0.0, 80.0, 40.0), (260.0, 0.0, 80.0, 40.0)],
+            Vec::new(),
+        );
+        let bounds = Rect::new(-100.0, -140.0, 340.0, 140.0);
+
+        // +90° then +90° (same rotational direction = 180° U-hook reversal)
+        let u_turn = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Right,
+            true,
+            vec![(40.0, 0.0), (140.0, 0.0), (140.0, 60.0), (40.0, 60.0)],
+        )];
+        // +90° then -90° (opposite rotational direction = S/Z step)
+        let z_step = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 0.0), (140.0, 0.0), (140.0, 60.0), (240.0, 60.0)],
+        )];
+
+        let r_u = analyze_cognitive_load(&g, &l, &u_turn, &[], &bounds);
+        let r_z = analyze_cognitive_load(&g, &l, &z_step, &[], &bounds);
+        assert_eq!(r_u.total_bends, 2);
+        assert_eq!(r_z.total_bends, 2);
+        assert_eq!(r_u.u_turn_count, 1);
+        assert_eq!(r_z.u_turn_count, 0);
+        assert!(
+            r_u.bends > r_z.bends,
+            "expected U-turn bends {} > Z-step bends {}",
+            r_u.bends,
+            r_z.bends
+        );
+        let p_u = route_cognitive_penalty(260.0, 0, 2, 1, 0.0, 0.0, 0.0, 0.0, 0, true);
+        let p_z = route_cognitive_penalty(260.0, 0, 2, 0, 0.0, 0.0, 0.0, 0.0, 0, true);
+        assert!((p_u - p_z - 220.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn superlinear_concentrated_bends_score_worse_than_balanced() {
+        let g = make_graph(4, vec![(0, 1, ""), (2, 3, "")], Vec::new());
+        let l = make_layout(
+            &[
+                (0.0, 0.0, 80.0, 40.0),
+                (300.0, 0.0, 80.0, 40.0),
+                (0.0, 160.0, 80.0, 40.0),
+                (300.0, 160.0, 80.0, 40.0),
+            ],
+            Vec::new(),
+        );
+        let bounds = Rect::new(-100.0, -100.0, 380.0, 280.0);
+
+        // [6 bends (monotonic staircase -> 0 U-turns), 0 bends]
+        let skewed = vec![
+            make_routed(
+                0,
+                Side::Right,
+                Side::Left,
+                true,
+                vec![
+                    (40.0, 0.0),
+                    (80.0, 0.0),
+                    (80.0, 30.0),
+                    (120.0, 30.0),
+                    (120.0, 60.0),
+                    (160.0, 60.0),
+                    (160.0, 90.0),
+                    (260.0, 90.0),
+                ],
+            ),
+            make_routed(1, Side::Right, Side::Left, true, vec![(40.0, 160.0), (260.0, 160.0)]),
+        ];
+        // [3 bends (monotonic staircase -> 0 U-turns), 3 bends] — same total 6 bends, 0 U-turns
+        let balanced = vec![
+            make_routed(
+                0,
+                Side::Right,
+                Side::Left,
+                true,
+                vec![
+                    (40.0, 0.0),
+                    (100.0, 0.0),
+                    (100.0, 30.0),
+                    (180.0, 30.0),
+                    (180.0, 60.0),
+                ],
+            ),
+            make_routed(
+                1,
+                Side::Right,
+                Side::Left,
+                true,
+                vec![
+                    (40.0, 160.0),
+                    (100.0, 160.0),
+                    (100.0, 190.0),
+                    (180.0, 190.0),
+                    (180.0, 220.0),
+                ],
+            ),
+        ];
+
+        let r_skew = analyze_cognitive_load(&g, &l, &skewed, &[], &bounds);
+        let r_bal = analyze_cognitive_load(&g, &l, &balanced, &[], &bounds);
+        assert_eq!(r_skew.total_bends, 6);
+        assert_eq!(r_bal.total_bends, 6);
+        assert_eq!(r_skew.u_turn_count, 0);
+        assert_eq!(r_bal.u_turn_count, 0);
+        assert!(
+            r_skew.superlinear_bend_penalty > r_bal.superlinear_bend_penalty,
+            "expected skewed superlinear {} > balanced {}",
+            r_skew.superlinear_bend_penalty,
+            r_bal.superlinear_bend_penalty
+        );
+        assert!(
+            r_skew.bends > r_bal.bends,
+            "expected skewed bends {} > balanced bends {}",
+            r_skew.bends,
+            r_bal.bends
+        );
     }
 }

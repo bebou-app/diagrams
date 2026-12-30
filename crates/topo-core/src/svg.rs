@@ -305,6 +305,63 @@ pub fn scene_to_svg(scene: &Scene) -> String {
         out.push_str("</g>\n");
     }
 
+    // 2b. Line-jump hop arcs (drawn after all base edge strokes so halos cleanly bridge crossings)
+    let bg_hex = hex_str(scene.background);
+    for e in &scene.edges {
+        if e.jumps.is_empty() {
+            continue;
+        }
+        let gap_w = e.stroke_width + 4.5;
+        let arc_stroke = if e.opacity < 0.999 {
+            Rgba::new(
+                e.stroke.r,
+                e.stroke.g,
+                e.stroke.b,
+                (e.stroke.a as f32 * e.opacity.clamp(0.0, 1.0)).round() as u8,
+            )
+        } else {
+            e.stroke
+        };
+        let _ = writeln!(out, r#"<g class="topo-edge-jumps">"#);
+        for j in &e.jumps {
+            let r = j.radius;
+            if j.horizontal {
+                let _ = writeln!(
+                    out,
+                    r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{bg_hex}" stroke-width="{gap_w:.2}" stroke-linecap="butt"/>"#,
+                    j.x - r, j.y, j.x + r, j.y
+                );
+                let _ = writeln!(
+                    out,
+                    r#"<path d="M{:.1} {:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1}" fill="none" stroke="{bg_hex}" stroke-width="{:.2}" stroke-linecap="round"/>"#,
+                    j.x - r, j.y, j.x + r, j.y, e.stroke_width + 3.0
+                );
+                let _ = writeln!(
+                    out,
+                    r#"<path d="M{:.1} {:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1}" fill="none" {} stroke-linecap="round"/>"#,
+                    j.x - r, j.y, j.x + r, j.y, stroke_attrs(arc_stroke, e.stroke_width)
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{bg_hex}" stroke-width="{gap_w:.2}" stroke-linecap="butt"/>"#,
+                    j.x, j.y - r, j.x, j.y + r
+                );
+                let _ = writeln!(
+                    out,
+                    r#"<path d="M{:.1} {:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1}" fill="none" stroke="{bg_hex}" stroke-width="{:.2}" stroke-linecap="round"/>"#,
+                    j.x, j.y - r, j.x, j.y + r, e.stroke_width + 3.0
+                );
+                let _ = writeln!(
+                    out,
+                    r#"<path d="M{:.1} {:.1} A{r:.1} {r:.1} 0 0 1 {:.1} {:.1}" fill="none" {} stroke-linecap="round"/>"#,
+                    j.x, j.y - r, j.x, j.y + r, stroke_attrs(arc_stroke, e.stroke_width)
+                );
+            }
+        }
+        out.push_str("</g>\n");
+    }
+
     // 3. Nodes
     for n in &scene.nodes {
         let op = if n.opacity < 0.999 {

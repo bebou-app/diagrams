@@ -219,6 +219,7 @@ fn hash_scene_static(scene: &Scene, pw: u32, ph: u32, dpr: f32) -> u64 {
         g.stroke.g.hash(&mut h);
         g.stroke.b.hash(&mut h);
         g.stroke_width.to_bits().hash(&mut h);
+        g.opacity.to_bits().hash(&mut h);
         g.title_run.text.hash(&mut h);
     }
     scene.edges.len().hash(&mut h);
@@ -233,7 +234,14 @@ fn hash_scene_static(scene: &Scene, pw: u32, ph: u32, dpr: f32) -> u64 {
         e.stroke.g.hash(&mut h);
         e.stroke.b.hash(&mut h);
         e.stroke_width.to_bits().hash(&mut h);
+        e.opacity.to_bits().hash(&mut h);
         e.dash.len().hash(&mut h);
+        e.jumps.len().hash(&mut h);
+        for j in &e.jumps {
+            j.x.to_bits().hash(&mut h);
+            j.y.to_bits().hash(&mut h);
+            j.horizontal.hash(&mut h);
+        }
         e.animate_overlay.hash(&mut h);
         (e.start_marker.kind as u8).hash(&mut h);
         (e.end_marker.kind as u8).hash(&mut h);
@@ -252,6 +260,7 @@ fn hash_scene_static(scene: &Scene, pw: u32, ph: u32, dpr: f32) -> u64 {
         n.stroke.g.hash(&mut h);
         n.stroke.b.hash(&mut h);
         n.stroke_width.to_bits().hash(&mut h);
+        n.opacity.to_bits().hash(&mut h);
         n.pinned_dot.is_some().hash(&mut h);
         for tr in &n.text_runs {
             tr.text.hash(&mut h);
@@ -271,6 +280,7 @@ fn hash_scene_static(scene: &Scene, pw: u32, ph: u32, dpr: f32) -> u64 {
         l.stroke.r.hash(&mut h);
         l.stroke.g.hash(&mut h);
         l.stroke.b.hash(&mut h);
+        l.opacity.to_bits().hash(&mut h);
         for tr in &l.text_runs {
             tr.text.hash(&mut h);
         }
@@ -473,6 +483,44 @@ fn draw_edge_base(e: &SceneEdge, pixmap: &mut Pixmap, xf: Transform, dash_offset
         }
     } else if let Some(path) = path_from_cmds(&e.path_cmds) {
         pixmap.stroke_path(&path, &solid_paint(e.stroke, e.opacity), &st, xf, None);
+    }
+}
+
+fn draw_edge_jumps(e: &SceneEdge, background: Rgba, pixmap: &mut Pixmap, xf: Transform) {
+    if e.jumps.is_empty() {
+        return;
+    }
+    let gap_stroke = make_stroke(e.stroke_width + 4.5, LineCap::Butt, LineJoin::Miter, &[], 0.0);
+    let halo_stroke = make_stroke(e.stroke_width + 3.0, LineCap::Round, LineJoin::Round, &[], 0.0);
+    let arc_stroke = make_stroke(e.stroke_width, LineCap::Round, LineJoin::Round, &[], 0.0);
+    let bg_paint = solid_paint(background, 1.0);
+    let fg_paint = solid_paint(e.stroke, e.opacity);
+
+    for j in &e.jumps {
+        let r = j.radius;
+        let k = r * KAPPA;
+        let mut gap = PathBuilder::new();
+        let mut arc = PathBuilder::new();
+        if j.horizontal {
+            gap.move_to(j.x - r, j.y);
+            gap.line_to(j.x + r, j.y);
+            arc.move_to(j.x - r, j.y);
+            arc.cubic_to(j.x - r, j.y - k, j.x - k, j.y - r, j.x, j.y - r);
+            arc.cubic_to(j.x + k, j.y - r, j.x + r, j.y - k, j.x + r, j.y);
+        } else {
+            gap.move_to(j.x, j.y - r);
+            gap.line_to(j.x, j.y + r);
+            arc.move_to(j.x, j.y - r);
+            arc.cubic_to(j.x + k, j.y - r, j.x + r, j.y - k, j.x + r, j.y);
+            arc.cubic_to(j.x + r, j.y + k, j.x + k, j.y + r, j.x, j.y + r);
+        }
+        if let Some(gp) = gap.finish() {
+            pixmap.stroke_path(&gp, &bg_paint, &gap_stroke, xf, None);
+        }
+        if let Some(ap) = arc.finish() {
+            pixmap.stroke_path(&ap, &bg_paint, &halo_stroke, xf, None);
+            pixmap.stroke_path(&ap, &fg_paint, &arc_stroke, xf, None);
+        }
     }
 }
 
@@ -967,6 +1015,11 @@ pub fn render_scene(
         } else {
             for e in &scene.edges {
                 draw_edge_base(e, &mut underlay, xf, 0.0);
+            }
+            for e in &scene.edges {
+                draw_edge_jumps(e, scene.background, &mut underlay, xf);
+            }
+            for e in &scene.edges {
                 draw_marker(&e.end_marker, e.opacity, scene.sketch_mode, &mut underlay, xf);
                 draw_marker(&e.start_marker, e.opacity, scene.sketch_mode, &mut underlay, xf);
             }
@@ -986,10 +1039,13 @@ pub fn render_scene(
         for e in &scene.edges {
             if !e.dash.is_empty() {
                 draw_edge_base(e, pixmap, xf, e.dash_offset);
-                draw_marker(&e.end_marker, e.opacity, scene.sketch_mode, pixmap, xf);
-                draw_marker(&e.start_marker, e.opacity, scene.sketch_mode, pixmap, xf);
             } else if e.animate_overlay {
                 draw_edge_overlay(e, pixmap, xf);
+            }
+        }
+        for e in &scene.edges {
+            draw_edge_jumps(e, scene.background, pixmap, xf);
+            if !e.dash.is_empty() || e.animate_overlay {
                 draw_marker(&e.end_marker, e.opacity, scene.sketch_mode, pixmap, xf);
                 draw_marker(&e.start_marker, e.opacity, scene.sketch_mode, pixmap, xf);
             }

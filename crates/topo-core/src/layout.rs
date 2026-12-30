@@ -423,9 +423,9 @@ impl LayoutState {
         let grp = &graph.groups[gi];
         let (pad_x, pad_top, pad_bottom) = if self.nested_compound {
             if grp.depth == 0 {
-                (34.0f32, 60.0f32, 32.0f32)
+                (40.0f32, 64.0f32, 38.0f32)
             } else {
-                (26.0f32, 48.0f32, 26.0f32)
+                (30.0f32, 54.0f32, 32.0f32)
             }
         } else {
             (28.0f32, 44.0f32, 26.0f32)
@@ -1491,10 +1491,10 @@ fn compute_hierarchical_compound_seeds(
         }
     }
 
-    let mut group_inner_gaps = vec![(zone_gap * 0.92).max(58.0); g];
+    let mut group_inner_gaps = vec![(zone_gap * 0.96).max(62.0); g];
     for gi in 0..g {
         let t = group_internal_cross[gi] as f32;
-        group_inner_gaps[gi] = zone_gap.max(60.0 + (t * 5.8).min(88.0));
+        group_inner_gaps[gi] = zone_gap.max(66.0 + (t * 6.8).min(104.0));
     }
 
     // Per-group local leaf positions relative to group center (0, 0), and packed (width, height)
@@ -1576,18 +1576,27 @@ fn compute_hierarchical_compound_seeds(
         let rows = k.div_ceil(cols);
 
         // Give labeled & high-degree internal corridors enough width for 2+ tracks and pills without canvas sprawl.
-        let base_gx = if has_labeled_internal { 72.0f32 } else { 56.0f32 };
-        let base_gy = if has_labeled_internal { 58.0f32 } else { 46.0f32 };
-        let gx = if avg_deg >= 4.5 { base_gx.max(80.0) } else { base_gx };
-        let gy = if avg_deg >= 4.5 { base_gy.max(64.0) } else { base_gy };
+        let max_deg = ordered.iter().map(|&li| node_degree[li]).max().unwrap_or(0);
+        let base_gx = if has_labeled_internal { 78.0f32 } else { 60.0f32 };
+        let base_gy = if has_labeled_internal { 64.0f32 } else { 50.0f32 };
+        let gx = if max_deg >= 5 || avg_deg >= 4.0 {
+            base_gx.max(96.0)
+        } else {
+            base_gx
+        };
+        let gy = if max_deg >= 5 || avg_deg >= 4.0 {
+            base_gy.max(74.0)
+        } else {
+            base_gy
+        };
 
         let mut col_w = vec![0.0f32; cols];
         let mut row_h = vec![0.0f32; rows];
         for (idx, &li) in ordered.iter().enumerate() {
             let r = idx / cols;
             let c = idx % cols;
-            let hb_x = if node_degree[li] >= 5 { 14.0 } else { 0.0 };
-            let hb_y = if node_degree[li] >= 5 { 12.0 } else { 0.0 };
+            let hb_x = if node_degree[li] >= 5 { 22.0 } else { 0.0 };
+            let hb_y = if node_degree[li] >= 5 { 18.0 } else { 0.0 };
             col_w[c] = col_w[c].max(w[li] + hb_x);
             row_h[r] = row_h[r].max(h[li] + hb_y);
         }
@@ -1620,10 +1629,17 @@ fn compute_hierarchical_compound_seeds(
     // Pack every group bottom-up (groups are ordered deepest-first in GraphIR)
     for gi in 0..g {
         let grp = &graph.groups[gi];
+        let has_hub = grp.all_leaves.iter().any(|&li| node_degree[li] >= 5);
         let (pad_x, pad_top, pad_bottom) = if grp.depth == 0 {
-            (36.0f32, 60.0f32, 34.0f32)
+            if has_hub {
+                (44.0f32, 66.0f32, 42.0f32)
+            } else {
+                (40.0f32, 64.0f32, 38.0f32)
+            }
+        } else if has_hub {
+            (36.0f32, 58.0f32, 38.0f32)
         } else {
-            (28.0f32, 54.0f32, 30.0f32)
+            (30.0f32, 54.0f32, 32.0f32)
         };
 
         let (inner_w, inner_h, mut offs) = if grp.child_groups.is_empty() {
@@ -1824,9 +1840,9 @@ fn compute_hierarchical_compound_seeds(
         .copied()
         .max()
         .unwrap_or(0) as f32;
-    let seam_gap = (82.0 + busiest_seam * 11.0).clamp(90.0, 172.0);
+    let seam_gap = (84.0 + busiest_seam * 11.5).clamp(92.0, 174.0);
     let macro_gap_x = zone_gap.max(seam_gap + 14.0);
-    let macro_gap_y = zone_gap.max(seam_gap - 6.0);
+    let macro_gap_y = zone_gap.max(seam_gap - 4.0);
     let root_corridor_gap = macro_gap_x.min(macro_gap_y);
 
     let r_dims: Vec<(f32, f32)> = roots.iter().map(|r| (r.w, r.h)).collect();
@@ -2027,6 +2043,125 @@ fn compute_hierarchical_compound_seeds(
                 break;
             }
         }
+        // Cold post-pack lane-alignment pass: shift unblocked leaf nodes onto shared X or Y axes
+        // with their strongest connected partner (turns 2-bend Z-jogs into 0-bend straight lines
+        // and 4-bend detours into 1-2 bend L-shapes) strictly inside their parent group bounds
+        // without introducing overlaps or crossings.
+        if n >= 12 {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for &(u, v) in &active_edges {
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+            // Compute each group's initial inner box so shifted leaves never blow up group borders.
+            let mut grp_bounds: Vec<Rect> = vec![Rect::new(0.0, 0.0, 0.0, 0.0); g];
+            for gi in 0..g {
+                let mut gx0 = f32::INFINITY;
+                let mut gy0 = f32::INFINITY;
+                let mut gx1 = f32::NEG_INFINITY;
+                let mut gy1 = f32::NEG_INFINITY;
+                for &li in &graph.groups[gi].all_leaves {
+                    gx0 = gx0.min(xs[li] - w[li] * 0.5);
+                    gy0 = gy0.min(ys[li] - h[li] * 0.5);
+                    gx1 = gx1.max(xs[li] + w[li] * 0.5);
+                    gy1 = gy1.max(ys[li] + h[li] * 0.5);
+                }
+                if gx0.is_finite() {
+                    grp_bounds[gi] = Rect::new(gx0 - 18.0, gy0 - 12.0, gx1 + 18.0, gy1 + 12.0);
+                }
+            }
+            let min_gap_x = 42.0f32;
+            let min_gap_y = 32.0f32;
+            let is_clear = |li: usize, nx: f32, ny: f32, cur_xs: &[f32], cur_ys: &[f32]| -> bool {
+                if let Some(pg) = graph.leaves[li].parent {
+                    let gb = grp_bounds[pg];
+                    if nx - w[li] * 0.5 < gb.min_x
+                        || nx + w[li] * 0.5 > gb.max_x
+                        || ny - h[li] * 0.5 < gb.min_y
+                        || ny + h[li] * 0.5 > gb.max_y
+                    {
+                        return false;
+                    }
+                }
+                for k in 0..n {
+                    if k == li {
+                        continue;
+                    }
+                    let req_x = (w[li] + w[k]) * 0.5 + min_gap_x;
+                    let req_y = (h[li] + h[k]) * 0.5 + min_gap_y;
+                    if (nx - cur_xs[k]).abs() < req_x && (ny - cur_ys[k]).abs() < req_y {
+                        return false;
+                    }
+                }
+                true
+            };
+            let (mut base_c, _) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+            // Process lower-degree leaves first so hubs act as stable alignment anchors.
+            let mut align_order: Vec<usize> = (0..n).collect();
+            align_order.sort_by_key(|&i| (node_degree[i], i));
+            for _ in 0..2 {
+                let mut any_aligned = false;
+                for &li in &align_order {
+                    if adj[li].is_empty() {
+                        continue;
+                    }
+                    // Score candidate X and Y snaps from neighbors within lane-snap reach (<= 72 px).
+                    let mut best_dx = 0.0f32;
+                    let mut best_dy = 0.0f32;
+                    let mut best_gain = 0usize;
+                    let orig_x = xs[li];
+                    let orig_y = ys[li];
+
+                    for &nb in &adj[li] {
+                        let dx = xs[nb] - orig_x;
+                        if dx.abs() >= 4.0 && dx.abs() <= 72.0 {
+                            let tx = xs[nb];
+                            if is_clear(li, tx, orig_y, &xs, &ys) {
+                                xs[li] = tx;
+                                let (nc, _) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                                xs[li] = orig_x;
+                                if nc <= base_c {
+                                    let gain = adj[li].iter().filter(|&&p| (xs[p] - tx).abs() < 3.0).count();
+                                    if gain > best_gain {
+                                        best_gain = gain;
+                                        best_dx = dx;
+                                        best_dy = 0.0;
+                                    }
+                                }
+                            }
+                        }
+                        let dy = ys[nb] - orig_y;
+                        if dy.abs() >= 4.0 && dy.abs() <= 56.0 {
+                            let ty = ys[nb];
+                            if is_clear(li, orig_x, ty, &xs, &ys) {
+                                ys[li] = ty;
+                                let (nc, _) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                                ys[li] = orig_y;
+                                if nc <= base_c {
+                                    let gain = adj[li].iter().filter(|&&p| (ys[p] - ty).abs() < 3.0).count();
+                                    if gain > best_gain {
+                                        best_gain = gain;
+                                        best_dx = 0.0;
+                                        best_dy = dy;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_gain > 0 {
+                        xs[li] += best_dx;
+                        ys[li] += best_dy;
+                        let (nc, _) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                        base_c = nc;
+                        any_aligned = true;
+                    }
+                }
+                if !any_aligned {
+                    break;
+                }
+            }
+        }
+
         for i in 0..n {
             out[i] = ((xs[i], ys[i]), (xs[i], ys[i]));
         }

@@ -183,7 +183,7 @@ pub fn solve_labels(
         let mut best_anchor = (0.0f32, 0.0f32);
 
         let area_w = if prev_lp.is_some() { 0.25 } else { 60.0 };
-        let border_pen = if prev_lp.is_some() { 18.0 } else { 3600.0 };
+        let border_pen = if prev_lp.is_some() { 18.0 } else { 4800.0 };
         let cross_pen = if prev_lp.is_some() { 16.0 } else { 1400.0 };
         let pill_pad_x = if prev_lp.is_none() { 8.5 } else { 7.0 };
         let pill_pad_y = if prev_lp.is_none() { 6.5 } else { 5.5 };
@@ -252,7 +252,7 @@ pub fn solve_labels(
                     penalty_sum += 180.0;
                 }
             }
-            let border_rect = if prev_lp.is_none() { rect.expand(10.0, 10.0) } else { rect };
+            let border_rect = if prev_lp.is_none() { rect.expand(12.0, 12.0) } else { rect };
             for &gb in groups {
                 if gb.width() > 0.0 && border_rect.intersects(&gb) && rect_crosses_border(border_rect, gb) {
                     penalty_sum += border_pen;
@@ -375,9 +375,23 @@ pub fn solve_labels(
             }
         }
 
-        // On cold orthogonal layouts, also sample candidates along the top-2 longest straight
-        // interior segments so labels naturally glide onto wide, clear corridors far from bends!
-        if prev_lp.is_none() && edge.is_ortho && edge.control_pts.len() >= 3 && best_score > 25.0 {
+        // On cold orthogonal layouts, also sample candidates along the top-3 longest straight
+        // interior segments so labels naturally glide onto wide, clear corridors far from bends & borders!
+        let cur_near_border = prev_lp.is_none() && {
+            let r = Rect::from_center(best_pos.0, best_pos.1, lw, lh).expand(10.0, 10.0);
+            layout
+                .group_boxes
+                .iter()
+                .any(|gb| gb.width() > 0.0 && r.intersects(gb) && rect_crosses_border(r, *gb))
+        };
+        let cur_near_corner = prev_lp.is_none()
+            && edge.is_ortho
+            && near_ortho_corner(best_anchor, &edge.control_pts);
+        if prev_lp.is_none()
+            && edge.is_ortho
+            && edge.control_pts.len() >= 3
+            && (best_score > 18.0 || cur_near_border || cur_near_corner)
+        {
             let mut segs: Vec<(f32, (f32, f32), (f32, f32))> = edge
                 .control_pts
                 .windows(2)
@@ -397,17 +411,22 @@ pub fn solve_labels(
             } else {
                 segs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             }
-            for (len, a, b) in segs.into_iter().take(2) {
+            for (len, a, b) in segs.into_iter().take(3) {
                 let tx = (b.0 - a.0) / len;
                 let ty = (b.1 - a.1) / len;
                 let nx = -ty;
                 let ny = tx;
                 for &frac in &[0.50f32, 0.35, 0.65] {
                     let pt = (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac);
+                    let seg_corner_pen = if near_ortho_corner(pt, &edge.control_pts) {
+                        18.0
+                    } else {
+                        0.0
+                    };
                     for &off in &[0.0f32, 14.0, -14.0, 26.0, -26.0] {
                         let cx = pt.0 + nx * off;
                         let cy = pt.1 + ny * off;
-                        let base_cost = (frac - 0.5).abs() * 14.0 + off.abs() * 1.1;
+                        let base_cost = (frac - 0.5).abs() * 14.0 + off.abs() * 1.1 + seg_corner_pen;
                         let (score, _) = if culled_ready {
                             eval_candidate(cx, cy, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
                         } else {

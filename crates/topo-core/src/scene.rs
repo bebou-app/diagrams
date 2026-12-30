@@ -209,6 +209,15 @@ pub struct SceneMarker {
     pub sketch_seed: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeJump {
+    pub x: f32,
+    pub y: f32,
+    pub horizontal: bool,
+    pub radius: f32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SceneEdge {
@@ -222,6 +231,7 @@ pub struct SceneEdge {
     pub path_cmds: Vec<PathCmd>,
     #[serde(with = "serde_opt_sketch_passes")]
     pub sketch_passes: Option<[Vec<PathCmd>; 2]>,
+    pub jumps: Vec<EdgeJump>,
     pub stroke: Rgba,
     pub stroke_width: f32,
     pub dash: Vec<f32>,
@@ -411,7 +421,166 @@ pub struct SceneBuildOptions<'a> {
     pub class_overrides: Option<&'a HashMap<String, String>>,
     pub hover_node: Option<usize>,
     pub hover_group: Option<usize>,
+    pub minimal_cards: bool,
+    pub collapse_labels: bool,
+    pub focus: Option<&'a str>,
     pub bounds: [f32; 4],
+}
+
+const FOCUS_DIM_OPACITY: f32 = 0.15;
+const JUMP_RADIUS: f32 = 6.0;
+
+fn class_matches_token(cls: &str, needle_lower: &str) -> bool {
+    let trimmed = cls.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || needle_lower.is_empty() {
+        return false;
+    }
+    if trimmed == needle_lower {
+        return true;
+    }
+    trimmed
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .any(|tok| tok == needle_lower)
+}
+
+/// 3-tier pre-attentive edge weight/opacity hierarchy:
+/// - `2`: Primary / active (`delegates`, `handoff`, `deploy`, `anchor`, `critical`, `alert`, `error`)
+/// - `1`: Standard (default solid edges)
+/// - `0`: Context / background (`dashed`, `symlink`, `bridge`, `muted`, `residual`)
+fn edge_visual_tier(cls: &str, dashed: bool) -> u8 {
+    let lower = cls.trim().to_ascii_lowercase();
+    let is_primary = !lower.is_empty()
+        && lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "delegates" | "handoff" | "deploy" | "anchor" | "critical" | "alert" | "error"
+                )
+            });
+    if is_primary && !dashed {
+        return 2;
+    }
+    let is_context = dashed
+        || lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .any(|tok| matches!(tok, "symlink" | "bridge" | "muted" | "residual"));
+    if is_context { 0 } else { 1 }
+}
+
+fn effective_sub_label(
+    icon_key: &str,
+    shape: &str,
+    stereotype: &str,
+    minimal_cards: bool,
+) -> String {
+    if minimal_cards && stereotype.trim().is_empty() {
+        return String::new();
+    }
+    icon_sub_label(icon_key, shape, stereotype)
+}
+
+#[derive(Clone, Copy)]
+struct OrthoSeg {
+    scene_edge_pos: usize,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    priority: i32,
+}
+
+fn compute_ortho_edge_jumps(edges: &mut [SceneEdge], edge_priorities: &[i32]) {
+    let mut h_segs: Vec<OrthoSeg> = Vec::new();
+    let mut v_segs: Vec<OrthoSeg> = Vec::new();
+
+    for (pos, e) in edges.iter().enumerate() {
+        if !e.is_ortho || e.pts.len() < 2 {
+            continue;
+        }
+        let prio = edge_priorities.get(pos).copied().unwrap_or(1);
+        for w in e.pts.windows(2) {
+            let (x1, y1) = w[0];
+            let (x2, y2) = w[1];
+            let dx = (x2 - x1).abs();
+            let dy = (y2 - y1).abs();
+            if dy < 0.75 && dx >= 18.0 {
+                h_segs.push(OrthoSeg {
+                    scene_edge_pos: pos,
+                    x1: x1.min(x2),
+                    y1: (y1 + y2) * 0.5,
+                    x2: x1.max(x2),
+                    y2: (y1 + y2) * 0.5,
+                    priority: prio,
+                });
+            } else if dx < 0.75 && dy >= 18.0 {
+                v_segs.push(OrthoSeg {
+                    scene_edge_pos: pos,
+                    x1: (x1 + x2) * 0.5,
+                    y1: y1.min(y2),
+                    x2: (x1 + x2) * 0.5,
+                    y2: y1.max(y2),
+                    priority: prio,
+                });
+            }
+        }
+    }
+
+    let seg_margin = 9.0;
+    let endpoint_margin = 12.0;
+    let min_jump_sep = JUMP_RADIUS * 2.0 + 3.0;
+
+    for h in &h_segs {
+        for v in &v_segs {
+            if h.scene_edge_pos == v.scene_edge_pos {
+                continue;
+            }
+            let ix = v.x1;
+            let iy = h.y1;
+            // Strictly interior intersection (ignore corners, colinear touches, shared endpoints).
+            if ix <= h.x1 + seg_margin || ix >= h.x2 - seg_margin {
+                continue;
+            }
+            if iy <= v.y1 + seg_margin || iy >= v.y2 - seg_margin {
+                continue;
+            }
+
+            let eh = &edges[h.scene_edge_pos];
+            let ev = &edges[v.scene_edge_pos];
+            let near_end = |e: &SceneEdge| {
+                let s = e.pts[0];
+                let t = e.pts[e.pts.len() - 1];
+                (ix - s.0).hypot(iy - s.1) < endpoint_margin
+                    || (ix - t.0).hypot(iy - t.1) < endpoint_margin
+            };
+            if near_end(eh) || near_end(ev) {
+                continue;
+            }
+
+            // Higher priority (focus / primary) jumps over lower priority; ties break H over V.
+            let (jumper_pos, is_horiz) = if h.priority > v.priority {
+                (h.scene_edge_pos, true)
+            } else if v.priority > h.priority {
+                (v.scene_edge_pos, false)
+            } else {
+                (h.scene_edge_pos, true)
+            };
+
+            let jumps = &mut edges[jumper_pos].jumps;
+            if jumps
+                .iter()
+                .any(|j| (j.x - ix).hypot(j.y - iy) < min_jump_sep)
+            {
+                continue;
+            }
+            jumps.push(EdgeJump {
+                x: ix,
+                y: iy,
+                horizontal: is_horiz,
+                radius: JUMP_RADIUS,
+            });
+        }
+    }
 }
 
 #[inline]
@@ -874,6 +1043,48 @@ pub fn build_scene(
         None
     };
 
+    // Optional --focus <class-or-group> filter state (case-insensitive).
+    let focus_needle = opts
+        .focus
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut focused_groups = std::collections::HashSet::<usize>::new();
+    let mut focused_group_leaves = std::collections::HashSet::<usize>::new();
+    let mut focused_edges = std::collections::HashSet::<usize>::new();
+    let mut focused_nodes = std::collections::HashSet::<usize>::new();
+    if let Some(ref needle) = focus_needle {
+        for (gi, gm) in graph.groups.iter().enumerate() {
+            let group_hit = class_matches_token(&gm.class, needle)
+                || gm.id.to_ascii_lowercase().contains(needle.as_str())
+                || gm.label.to_ascii_lowercase().contains(needle.as_str());
+            if group_hit {
+                focused_groups.insert(gi);
+                for &dg in &gm.all_groups {
+                    focused_groups.insert(dg);
+                }
+                for &li in &gm.all_leaves {
+                    focused_group_leaves.insert(li);
+                    focused_nodes.insert(li);
+                }
+            }
+        }
+        for (ni, nm) in graph.leaves.iter().enumerate() {
+            if class_matches_token(&nm.class, needle) {
+                focused_nodes.insert(ni);
+            }
+        }
+        for (ei, em) in graph.edges.iter().enumerate() {
+            let edge_hit = class_matches_token(&em.class, needle)
+                || focused_group_leaves.contains(&em.from)
+                || focused_group_leaves.contains(&em.to);
+            if edge_hit {
+                focused_edges.insert(ei);
+                focused_nodes.insert(em.from);
+                focused_nodes.insert(em.to);
+            }
+        }
+    }
+
     // 1. Groups (sorted outer-to-inner by depth)
     let has_nested_groups = graph.groups.iter().any(|g| !g.child_groups.is_empty());
     let macro_group_scale = if has_nested_groups && bounds.width() > 2000.0 {
@@ -894,7 +1105,17 @@ pub fn build_scene(
         let gm = &graph.groups[gi];
         let is_deployment = gm.shape == NodeShape::Deployment;
         let radius = if is_deployment { 4.0 } else { theme.group_radius };
-        let opacity = if is_muted_class(&gm.class) { 0.65 } else { 1.0 };
+        let opacity = if focus_needle.is_some() {
+            if focused_groups.contains(&gi) {
+                1.0
+            } else {
+                FOCUS_DIM_OPACITY
+            }
+        } else if is_muted_class(&gm.class) {
+            0.65
+        } else {
+            1.0
+        };
         let is_hovered = opts.hover_group == Some(gi);
         let resolved_sem = semantic_color(
             &gm.class,
@@ -1068,6 +1289,7 @@ pub fn build_scene(
 
     // 2. Edges
     let mut edges = Vec::with_capacity(graph.edges.len());
+    let mut edge_priorities = Vec::with_capacity(graph.edges.len());
     for (ei, r) in routed.iter().enumerate() {
         if r.control_pts.len() < 2 || ei >= graph.edges.len() {
             continue;
@@ -1090,12 +1312,28 @@ pub fn build_scene(
         } else {
             col(theme.edge_color)
         };
-        let stroke_width = if has_sem {
-            theme.edge_width + 0.3
-        } else {
-            theme.edge_width
+        let tier = edge_visual_tier(&em.class, em.dashed);
+        let stroke_width = match tier {
+            2 => (theme.edge_width * 1.28).max(2.0),
+            0 => (theme.edge_width * 0.85).max(1.15),
+            _ => theme.edge_width,
         };
-        let opacity = if is_muted_class(&em.class) { 0.65 } else { 1.0 };
+        let is_focused = focus_needle.is_none() || focused_edges.contains(&ei);
+        let opacity = if focus_needle.is_some() {
+            if is_focused { 1.0 } else { FOCUS_DIM_OPACITY }
+        } else {
+            match tier {
+                2 => 1.0,
+                0 => {
+                    if is_muted_class(&em.class) {
+                        0.65
+                    } else {
+                        0.68
+                    }
+                }
+                _ => 0.95,
+            }
+        };
         let (start_m, end_m) =
             resolve_edge_markers(em.start_marker, em.end_marker, em.undirected, em.bidirectional);
         let dash = if em.dashed {
@@ -1124,6 +1362,7 @@ pub fn build_scene(
             None
         };
         let animate_overlay = opts.animate_edges
+            && is_focused
             && !em.dashed
             && !em.undirected
             && end_m == EdgeMarker::Arrow;
@@ -1131,6 +1370,12 @@ pub fn build_scene(
 
         let end_pt = r.control_pts[r.control_pts.len() - 1];
         let start_pt = r.control_pts[0];
+        let jump_prio = (if focus_needle.is_some() && is_focused {
+            10
+        } else {
+            0
+        }) + tier as i32;
+        edge_priorities.push(jump_prio);
         edges.push(SceneEdge {
             idx: ei,
             from: em.from,
@@ -1140,6 +1385,7 @@ pub fn build_scene(
             pts: r.control_pts.clone(),
             path_cmds,
             sketch_passes,
+            jumps: Vec::new(),
             stroke,
             stroke_width,
             dash,
@@ -1172,6 +1418,7 @@ pub fn build_scene(
             },
         });
     }
+    compute_ortho_edge_jumps(&mut edges, &edge_priorities);
 
     // 3. Nodes
     let (anchor_fill, anchor_stroke, anchor_text, anchor_sub) =
@@ -1194,7 +1441,17 @@ pub fn build_scene(
         let pinned = layout.pinned.get(ni).copied().unwrap_or(false);
         let hovered = opts.hover_node == Some(ni);
         let is_anchor = is_anchor_class(&nm.class);
-        let opacity = if is_muted_class(&nm.class) { 0.65 } else { 1.0 };
+        let opacity = if focus_needle.is_some() {
+            if focused_nodes.contains(&ni) {
+                1.0
+            } else {
+                FOCUS_DIM_OPACITY
+            }
+        } else if is_muted_class(&nm.class) {
+            0.65
+        } else {
+            1.0
+        };
         let resolved_sem = semantic_color(
             &nm.class,
             "",
@@ -1558,24 +1815,28 @@ pub fn build_scene(
             }
             let tag_text = if !nm.stereotype.is_empty() {
                 format!("«{}»", nm.stereotype)
+            } else if opts.minimal_cards {
+                String::new()
             } else {
                 prov.tag.to_string()
             };
-            text_runs.push(make_text_run(
-                fonts,
-                &tag_text,
-                cx,
-                by + box_sz + 6.0 + lines.len() as f32 * 15.0 + 1.0,
-                max_text_w,
-                tag_style,
-                if has_sem {
-                    col(&resolved_sem)
-                } else {
-                    col(prov.fg)
-                },
-                TextAlign::Center,
-                TextBaseline::Top,
-            ));
+            if !tag_text.is_empty() {
+                text_runs.push(make_text_run(
+                    fonts,
+                    &tag_text,
+                    cx,
+                    by + box_sz + 6.0 + lines.len() as f32 * 15.0 + 1.0,
+                    max_text_w,
+                    tag_style,
+                    if has_sem {
+                        col(&resolved_sem)
+                    } else {
+                        col(prov.fg)
+                    },
+                    TextAlign::Center,
+                    TextBaseline::Top,
+                ));
+            }
 
             nodes.push(SceneNode {
                 idx: ni,
@@ -1786,7 +2047,8 @@ pub fn build_scene(
 
         let tx = wx + well + 10.0;
         let max_text_w = (x + w - tx - 10.0).max(24.0);
-        let sub_label = icon_sub_label(&nm.icon, nm.shape.as_str(), &nm.stereotype);
+        let sub_label =
+            effective_sub_label(&nm.icon, nm.shape.as_str(), &nm.stereotype, opts.minimal_cards);
         let title_style = if opts.sketch_mode {
             FontStyle::sketch(600, 12.5)
         } else {
@@ -1922,13 +2184,75 @@ pub fn build_scene(
         } else {
             FontStyle::mono(500, 10.5)
         };
-        for lp in labels {
+
+        // Optional repeated sibling fan-in consolidation (>= 3 identical labels on same target).
+        let mut suppressed_labels = std::collections::HashSet::<usize>::new();
+        let mut consolidated_text = HashMap::<usize, String>::new();
+        if opts.collapse_labels {
+            let mut groups_by_target: HashMap<(usize, String, bool), Vec<usize>> = HashMap::new();
+            for (li, lp) in labels.iter().enumerate() {
+                let Some(em) = graph.edges.get(lp.edge_idx) else {
+                    continue;
+                };
+                let trimmed = em.label.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let is_ortho = routed.get(lp.edge_idx).is_some_and(|r| r.is_ortho);
+                if !is_ortho {
+                    continue;
+                }
+                let is_foc = focus_needle.is_none() || focused_edges.contains(&lp.edge_idx);
+                groups_by_target
+                    .entry((em.to, trimmed.to_string(), is_foc))
+                    .or_default()
+                    .push(li);
+            }
+            for ((_, text, _), idxs) in groups_by_target {
+                if idxs.len() < 3 {
+                    continue;
+                }
+                let count = idxs.len();
+                let mut sum_x = 0.0f32;
+                let mut sum_y = 0.0f32;
+                for &li in &idxs {
+                    sum_x += labels[li].x;
+                    sum_y += labels[li].y;
+                }
+                let mx = sum_x / count as f32;
+                let my = sum_y / count as f32;
+                let keep = *idxs
+                    .iter()
+                    .min_by(|&&a, &&b| {
+                        let da = (labels[a].x - mx).hypot(labels[a].y - my);
+                        let db = (labels[b].x - mx).hypot(labels[b].y - my);
+                        da.total_cmp(&db).then_with(|| a.cmp(&b))
+                    })
+                    .unwrap();
+                for &li in &idxs {
+                    if li != keep {
+                        suppressed_labels.insert(li);
+                    }
+                }
+                let badge = format!("{text} (×{count})");
+                consolidated_text.insert(keep, badge);
+            }
+        }
+
+        for (li, lp) in labels.iter().enumerate() {
+            if suppressed_labels.contains(&li) {
+                continue;
+            }
             let Some(em) = graph.edges.get(lp.edge_idx) else {
                 continue;
             };
             if em.label.is_empty() {
                 continue;
             }
+            let display_label = consolidated_text
+                .get(&li)
+                .map(|s| s.as_str())
+                .unwrap_or(em.label.as_str());
             let resolved_sem = semantic_color(
                 &em.class,
                 "",
@@ -1951,13 +2275,33 @@ pub fn build_scene(
             } else {
                 col(theme.label_border)
             };
-            let opacity = if is_muted_class(&em.class) { 0.65 } else { 1.0 };
+            let opacity = if focus_needle.is_some() {
+                if focused_edges.contains(&lp.edge_idx) {
+                    1.0
+                } else {
+                    FOCUS_DIM_OPACITY
+                }
+            } else if is_muted_class(&em.class) {
+                0.65
+            } else {
+                1.0
+            };
             let leader_line = if (lp.x - lp.anchor_x).hypot(lp.y - lp.anchor_y) > 22.0 {
                 Some(((lp.anchor_x, lp.anchor_y), (lp.x, lp.y)))
             } else {
                 None
             };
-            let rect = lp.rect();
+            let lines: Vec<&str> = display_label.split('\n').collect();
+            let eff_w = if consolidated_text.contains_key(&li) {
+                let mut mw = 0.0f32;
+                for line in &lines {
+                    mw = mw.max(fonts.measure_text(line, label_style));
+                }
+                lp.w.max((mw + 16.0).ceil())
+            } else {
+                lp.w
+            };
+            let rect = Rect::from_center(lp.x, lp.y, eff_w, lp.h);
             let (hachure_cmds, hachure_color, sketch_passes) = if opts.sketch_mode {
                 let hc = with_alpha(border_col, 0.14);
                 (
@@ -1985,10 +2329,9 @@ pub fn build_scene(
                 (Vec::new(), None, None)
             };
 
-            let lines: Vec<&str> = em.label.split('\n').collect();
             let line_h = 14.0;
             let start_y = lp.y - ((lines.len() as f32 - 1.0) * line_h) * 0.5;
-            let max_w = (lp.w - 8.0).max(16.0);
+            let max_w = (eff_w - 8.0).max(16.0);
             let mut text_runs = Vec::with_capacity(lines.len());
             for (k, line) in lines.iter().enumerate() {
                 text_runs.push(make_raw_text_run(
@@ -2051,6 +2394,17 @@ pub fn measure_node_sizes(
     fonts: &mut FontRegistry,
     style: NodeCardStyle,
     sketch: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    measure_node_sizes_with_opts(graph, fonts, style, sketch, false)
+}
+
+/// Measure node card dimensions with optional minimal-card subtitle suppression.
+pub fn measure_node_sizes_with_opts(
+    graph: &GraphIR,
+    fonts: &mut FontRegistry,
+    style: NodeCardStyle,
+    sketch: bool,
+    minimal_cards: bool,
 ) -> (Vec<f32>, Vec<f32>) {
     let mut widths = Vec::with_capacity(graph.leaves.len());
     let mut heights = Vec::with_capacity(graph.leaves.len());
@@ -2125,9 +2479,10 @@ pub fn measure_node_sizes(
 
         if style == NodeCardStyle::Icon {
             widths.push((max_line_w + 24.0).ceil().clamp(112.0, 280.0));
-            heights.push(82.0 + extra_h);
+            let has_tag = !minimal_cards || !nm.stereotype.trim().is_empty();
+            heights.push((if has_tag { 82.0 } else { 68.0 }) + extra_h);
         } else {
-            let sub = icon_sub_label(&nm.icon, nm.shape.as_str(), &nm.stereotype);
+            let sub = effective_sub_label(&nm.icon, nm.shape.as_str(), &nm.stereotype, minimal_cards);
             let sub_w = fonts.measure_text(&sub, sub_style);
             let text_start_pad = if style == NodeCardStyle::Stripe {
                 49.0
@@ -2139,14 +2494,15 @@ pub fn measure_node_sizes(
             } else {
                 152.0
             };
+            let base_h = if style == NodeCardStyle::Stripe {
+                if sub.is_empty() { 44.0 } else { 48.0 }
+            } else if sub.is_empty() {
+                48.0
+            } else {
+                54.0
+            };
             widths.push((text_start_pad + max_line_w.max(sub_w) + 14.0).ceil().clamp(min_w, 300.0));
-            heights.push(
-                (if style == NodeCardStyle::Stripe {
-                    48.0
-                } else {
-                    54.0
-                }) + extra_h,
-            );
+            heights.push(base_h + extra_h);
         }
     }
 

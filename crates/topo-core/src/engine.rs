@@ -18,14 +18,14 @@ use crate::camera::{
 };
 use crate::cognitive::{CognitiveLoadReport, analyze_cognitive_load};
 use crate::fonts::FontRegistry;
-use crate::ir::{FlowAxis, GraphIR, LayoutConfig, NodeCardStyle, Rect, RoutingMode};
+use crate::ir::{EdgeIR, EdgeMarker, FlowAxis, GraphIR, LayoutConfig, LeafNode, NodeCardStyle, NodeShape, Rect, RoutingMode};
 use crate::labels::{LabelPlacement, solve_labels};
 use crate::layout::LayoutState;
 use crate::parse_source;
 use crate::pdf::build_pdf_bytes;
 use crate::render::{RenderCache, encode_jpeg, encode_png, render_scene};
 use crate::router::{RoutedEdge, RoutingMemory, route_all_edges};
-use crate::scene::{Scene, SceneBuildOptions, SceneMode, build_scene, measure_label_sizes, measure_node_sizes};
+use crate::scene::{Scene, SceneBuildOptions, SceneMode, build_scene, measure_label_sizes, measure_node_sizes_with_opts};
 use crate::semantics::{LegendData, ResolvedClassPalette, build_class_palette, compute_legend_data};
 use crate::svg::scene_to_svg;
 use crate::themes::{ThemeId, get_force_preset, get_theme};
@@ -50,6 +50,9 @@ pub struct RenderOptions {
     pub class_overrides: HashMap<String, String>,
     pub hover_node: Option<usize>,
     pub hover_group: Option<usize>,
+    pub minimal_cards: bool,
+    pub collapse_labels: bool,
+    pub focus: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -65,6 +68,9 @@ impl Default for RenderOptions {
             class_overrides: HashMap::new(),
             hover_node: None,
             hover_group: None,
+            minimal_cards: false,
+            collapse_labels: false,
+            focus: None,
         }
     }
 }
@@ -131,6 +137,178 @@ enum DragMode {
     Pan { last_sx: f32, last_sy: f32 },
     Node { idx: usize, moved: bool, start_sx: f32, start_sy: f32, offset_x: f32, offset_y: f32 },
     Group { idx: usize, moved: bool, last_wx: f32, last_wy: f32 },
+}
+
+/// Collapse any compound `GraphIR` into a clean C4/executive macro graph:
+/// each depth-0 root group becomes one summary node and all inter-group edges are
+/// aggregated into weighted links (`×K top_label` or `K links`).
+pub fn collapse_to_macro(graph: &GraphIR) -> GraphIR {
+    if graph.root_groups.is_empty() {
+        return graph.clone();
+    }
+
+    let most_frequent = |counts: HashMap<String, usize>| -> Option<String> {
+        counts
+            .into_iter()
+            .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka)))
+            .map(|(k, _)| k)
+    };
+
+    let mut leaves: Vec<LeafNode> = Vec::with_capacity(graph.root_groups.len() + graph.root_leaves.len());
+    let mut leaf_to_macro = vec![0usize; graph.leaves.len()];
+
+    for &gi in &graph.root_groups {
+        let gm = &graph.groups[gi];
+        let macro_idx = leaves.len();
+
+        let mut icon_counts: HashMap<String, usize> = HashMap::new();
+        let mut class_counts: HashMap<String, usize> = HashMap::new();
+        for &li in &gm.all_leaves {
+            leaf_to_macro[li] = macro_idx;
+            let lm = &graph.leaves[li];
+            if !lm.icon.trim().is_empty() {
+                *icon_counts.entry(lm.icon.clone()).or_default() += 1;
+            }
+            if !lm.class.trim().is_empty() && !lm.class.trim().eq_ignore_ascii_case("anchor") {
+                *class_counts.entry(lm.class.clone()).or_default() += 1;
+            }
+        }
+
+        let n = gm.all_leaves.len();
+        let m = gm.all_groups.len().saturating_sub(1);
+        let summary_sub = if m > 0 {
+            format!(
+                "{n} {} · {m} {}",
+                if n == 1 { "node" } else { "nodes" },
+                if m == 1 { "group" } else { "groups" }
+            )
+        } else {
+            format!("{n} {}", if n == 1 { "node" } else { "nodes" })
+        };
+
+        let inherited_icon = most_frequent(icon_counts).unwrap_or_default();
+        let inherited_class = if !gm.class.trim().is_empty() {
+            gm.class.clone()
+        } else {
+            most_frequent(class_counts).unwrap_or_default()
+        };
+        let shape = match gm.shape {
+            NodeShape::Deployment | NodeShape::Component => gm.shape,
+            _ => NodeShape::Rectangle,
+        };
+
+        leaves.push(LeafNode {
+            id: gm.id.clone(),
+            label: gm.label.clone(),
+            parent: None,
+            icon: inherited_icon,
+            shape,
+            stereotype: summary_sub,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            class: inherited_class,
+            stroke: gm.stroke.clone(),
+            depth: 0,
+            pinned_pos: None,
+        });
+    }
+
+    for &li in &graph.root_leaves {
+        let macro_idx = leaves.len();
+        leaf_to_macro[li] = macro_idx;
+        let mut leaf = graph.leaves[li].clone();
+        leaf.parent = None;
+        leaf.depth = 0;
+        leaf.pinned_pos = None;
+        leaves.push(leaf);
+    }
+
+    struct EdgeAgg {
+        count: usize,
+        dashed_count: usize,
+        label_counts: HashMap<String, usize>,
+        class_counts: HashMap<String, usize>,
+        stroke: String,
+    }
+
+    let mut aggs: HashMap<(usize, usize), EdgeAgg> = HashMap::new();
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for em in &graph.edges {
+        if em.from >= leaf_to_macro.len() || em.to >= leaf_to_macro.len() {
+            continue;
+        }
+        let fm = leaf_to_macro[em.from];
+        let tm = leaf_to_macro[em.to];
+        if fm == tm {
+            continue;
+        }
+        let key = (fm, tm);
+        let entry = aggs.entry(key).or_insert_with(|| {
+            order.push(key);
+            EdgeAgg {
+                count: 0,
+                dashed_count: 0,
+                label_counts: HashMap::new(),
+                class_counts: HashMap::new(),
+                stroke: String::new(),
+            }
+        });
+        entry.count += 1;
+        if em.dashed {
+            entry.dashed_count += 1;
+        }
+        let trimmed_lbl = em.label.trim();
+        if !trimmed_lbl.is_empty() {
+            *entry.label_counts.entry(trimmed_lbl.to_string()).or_default() += 1;
+        }
+        let trimmed_cls = em.class.trim();
+        if !trimmed_cls.is_empty() {
+            *entry.class_counts.entry(trimmed_cls.to_string()).or_default() += 1;
+        }
+        if entry.stroke.is_empty() && !em.stroke.trim().is_empty() {
+            entry.stroke = em.stroke.clone();
+        }
+    }
+
+    let mut edges: Vec<EdgeIR> = Vec::with_capacity(order.len());
+    for (fm, tm) in order {
+        let agg = aggs.remove(&(fm, tm)).unwrap();
+        let top_label = most_frequent(agg.label_counts);
+        let label = match (agg.count, top_label) {
+            (1, Some(lbl)) => lbl,
+            (1, None) => String::new(),
+            (k, Some(lbl)) => format!("×{k} {lbl}"),
+            (k, None) => format!("{k} links"),
+        };
+        let class = most_frequent(agg.class_counts).unwrap_or_default();
+        let dashed = agg.dashed_count * 2 > agg.count;
+        edges.push(EdgeIR {
+            from: fm,
+            to: tm,
+            label,
+            bidirectional: false,
+            undirected: false,
+            dashed,
+            start_marker: EdgeMarker::None,
+            end_marker: EdgeMarker::Arrow,
+            class,
+            stroke: agg.stroke,
+            is_residual: false,
+            is_back_edge: false,
+        });
+    }
+
+    let root_leaves: Vec<usize> = (0..leaves.len()).collect();
+    GraphIR {
+        syntax: graph.syntax.clone(),
+        leaves,
+        groups: Vec::new(),
+        root_leaves,
+        root_groups: Vec::new(),
+        edges,
+        classes: graph.classes.clone(),
+        warnings: graph.warnings.clone(),
+    }
 }
 
 /// Complete pure-Rust interactive & headless diagram engine.
@@ -216,6 +394,14 @@ impl DiagramEngine {
     }
 
     pub fn load_source(&mut self, source: &str, opts: LoadOptions) -> LoadResult {
+        self.load_source_inner(source, opts, false)
+    }
+
+    pub fn load_macro_source(&mut self, source: &str, opts: LoadOptions) -> LoadResult {
+        self.load_source_inner(source, opts, true)
+    }
+
+    fn load_source_inner(&mut self, source: &str, opts: LoadOptions, macro_detail: bool) -> LoadResult {
         let syntax = detect_diagram_syntax(source);
         let parsed = parse_bebou_config(source, syntax);
 
@@ -273,7 +459,12 @@ impl DiagramEngine {
 
         self.drag = DragMode::None;
         self.saved_group_pins.clear();
-        self.graph = parse_source(source);
+        let parsed_graph = parse_source(source);
+        self.graph = if macro_detail {
+            collapse_to_macro(&parsed_graph)
+        } else {
+            parsed_graph
+        };
         let reused_count = prev_map.as_ref().map_or(0, |m| {
             self.graph
                 .leaves
@@ -284,7 +475,13 @@ impl DiagramEngine {
 
         // Measure exact node & label sizes via FontRegistry BEFORE force layout so spacing is exact.
         self.layout = LayoutState::from_graph(&self.graph, &self.cfg, prev_map.as_ref());
-        let (nw, nh) = measure_node_sizes(&self.graph, &mut self.fonts, self.cfg.card_style, cfg.sketch);
+        let (nw, nh) = measure_node_sizes_with_opts(
+            &self.graph,
+            &mut self.fonts,
+            self.cfg.card_style,
+            cfg.sketch,
+            self.render_opts.minimal_cards,
+        );
         self.layout.set_node_sizes(&self.graph, &nw, &nh);
         let (lw, lh) = measure_label_sizes(&self.graph, &mut self.fonts, cfg.sketch);
         self.custom_label_sizes = lw.into_iter().zip(lh).collect();
@@ -516,7 +713,13 @@ impl DiagramEngine {
         self.cfg.card_style = style;
         self.render_opts.card_style = style;
         self.bebou_config.card = style as u8;
-        let (nw, nh) = measure_node_sizes(&self.graph, &mut self.fonts, style, self.render_opts.sketch_mode);
+        let (nw, nh) = measure_node_sizes_with_opts(
+            &self.graph,
+            &mut self.fonts,
+            style,
+            self.render_opts.sketch_mode,
+            self.render_opts.minimal_cards,
+        );
         self.layout.set_node_sizes(&self.graph, &nw, &nh);
         self.layout.resolve_leaf_overlaps(2);
         self.routing_mem.clear();
@@ -529,6 +732,7 @@ impl DiagramEngine {
     pub fn set_render_options(&mut self, opts: RenderOptions) {
         let sketch_changed = self.render_opts.sketch_mode != opts.sketch_mode;
         let card_changed = self.render_opts.card_style != opts.card_style;
+        let minimal_changed = self.render_opts.minimal_cards != opts.minimal_cards;
         self.render_opts = opts.clone();
         self.bebou_config.theme = opts.theme_id;
         self.bebou_config.card = opts.card_style as u8;
@@ -538,9 +742,15 @@ impl DiagramEngine {
         self.bebou_config.animate = opts.animate_edges;
         self.bebou_config.sketch = opts.sketch_mode;
         self.bebou_config.class_overrides = opts.class_overrides;
-        if sketch_changed || card_changed {
+        if sketch_changed || card_changed || minimal_changed {
             self.cfg.card_style = opts.card_style;
-            let (nw, nh) = measure_node_sizes(&self.graph, &mut self.fonts, opts.card_style, opts.sketch_mode);
+            let (nw, nh) = measure_node_sizes_with_opts(
+                &self.graph,
+                &mut self.fonts,
+                opts.card_style,
+                opts.sketch_mode,
+                opts.minimal_cards,
+            );
             self.layout.set_node_sizes(&self.graph, &nw, &nh);
             let (lw, lh) = measure_label_sizes(&self.graph, &mut self.fonts, opts.sketch_mode);
             self.custom_label_sizes = lw.into_iter().zip(lh).collect();
@@ -853,6 +1063,9 @@ impl DiagramEngine {
                 class_overrides: Some(&self.render_opts.class_overrides),
                 hover_node: self.render_opts.hover_node,
                 hover_group: self.render_opts.hover_group,
+                minimal_cards: self.render_opts.minimal_cards,
+                collapse_labels: self.render_opts.collapse_labels,
+                focus: self.render_opts.focus.as_deref(),
                 bounds: self.bounds,
             },
         )
@@ -886,6 +1099,9 @@ impl DiagramEngine {
                 class_overrides: Some(&self.render_opts.class_overrides),
                 hover_node: None,
                 hover_group: None,
+                minimal_cards: self.render_opts.minimal_cards,
+                collapse_labels: self.render_opts.collapse_labels,
+                focus: self.render_opts.focus.as_deref(),
                 bounds: self.bounds,
             },
         )
