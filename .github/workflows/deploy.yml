@@ -11,4 +11,5 @@ jobs:
     uses: bebou-app/.github/.github/workflows/deploy-worker.yml@main
     with:
       rust: true
+      ffmpeg: true
     secrets: inherit
