@@ -1439,6 +1439,18 @@ pub fn route_all_edges(
                 true,
             );
         }
+        concentric_l_turn_swap_pass(
+            &mut out,
+            &graph.edges,
+            &edge_sides,
+            &mut start_ports,
+            &mut end_ports,
+            &node_rects,
+            &padded_nodes,
+            &layout.group_headers,
+            &mut mem.ortho_pts,
+            12.0,
+        );
         upgrade_direct_facing_and_slide_ports(
             &mut out,
             &graph.edges,
@@ -1458,6 +1470,231 @@ pub fn route_all_edges(
     }
 
     out
+}
+
+fn two_ortho_collinear(p1: &[(f32, f32)], p2: &[(f32, f32)], tol: f32) -> bool {
+    for wa in p1.windows(2) {
+        let ah = (wa[0].1 - wa[1].1).abs() < 1.5;
+        let (ax0, ax1) = (wa[0].0.min(wa[1].0), wa[0].0.max(wa[1].0));
+        let (ay0, ay1) = (wa[0].1.min(wa[1].1), wa[0].1.max(wa[1].1));
+        for wb in p2.windows(2) {
+            let bh = (wb[0].1 - wb[1].1).abs() < 1.5;
+            if ah != bh {
+                continue;
+            }
+            if ah {
+                if (wa[0].1 - wb[0].1).abs() < tol
+                    && ax0 < wb[0].0.max(wb[1].0) - 4.0
+                    && ax1 > wb[0].0.min(wb[1].0) + 4.0
+                {
+                    return true;
+                }
+            } else if (wa[0].0 - wb[0].0).abs() < tol
+                && ay0 < wb[0].1.max(wb[1].1) - 4.0
+                && ay1 > wb[0].1.min(wb[1].1) + 4.0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collin_excl_pair(
+    skip_a: usize,
+    skip_b: usize,
+    trial: &[(f32, f32)],
+    out_slice: &[RoutedEdge],
+    tol: f32,
+) -> bool {
+    for (oei, r) in out_slice.iter().enumerate() {
+        if oei == skip_a || oei == skip_b || !r.is_ortho || r.control_pts.len() < 2 {
+            continue;
+        }
+        if two_ortho_collinear(trial, &r.control_pts, tol) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Post-nudge cold concentric L-turn & direct-port swap pass: untangles crossing pairs sharing
+/// `(node, side)` even after lane nudging separates their parallel tracks, strictly enforcing
+/// `padded_nodes` (`14 px`) clearance, `>= 22 px` stubs, and wide collinear separation.
+#[allow(clippy::too_many_arguments)]
+fn concentric_l_turn_swap_pass(
+    out: &mut [RoutedEdge],
+    edges: &[crate::ir::EdgeIR],
+    edge_sides: &[(Side, Side, bool)],
+    start_ports: &mut [(f32, f32)],
+    end_ports: &mut [(f32, f32)],
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    group_headers: &[Rect],
+    mem_pts: &mut [Vec<(f32, f32)>],
+    collin_tol: f32,
+) {
+    let n = node_rects.len();
+    for _ in 0..2 {
+        let mut any_swapped = false;
+        for ni in 0..n {
+            for side_i in 0..4u8 {
+                let side = match side_i {
+                    0 => Side::Right,
+                    1 => Side::Left,
+                    2 => Side::Bottom,
+                    _ => Side::Top,
+                };
+                let mut inc: Vec<(usize, bool)> = Vec::new();
+                for (ei, e) in edges.iter().enumerate() {
+                    if !out[ei].is_ortho || e.from == e.to || out[ei].control_pts.len() < 3 {
+                        continue;
+                    }
+                    let (ss, ts, _) = edge_sides[ei];
+                    if e.from == ni && ss == side {
+                        inc.push((ei, true));
+                    } else if e.to == ni && ts == side {
+                        inc.push((ei, false));
+                    }
+                }
+                if inc.len() < 2 {
+                    continue;
+                }
+                for ai in 0..inc.len() {
+                    for bi in (ai + 1)..inc.len() {
+                        let (a, a_src) = inc[ai];
+                        let (b, b_src) = inc[bi];
+                        if count_pair_ortho_crossings(&out[a].control_pts, &out[b].control_pts) < 1 {
+                            continue;
+                        }
+                        let pa = if a_src { start_ports[a] } else { end_ports[a] };
+                        let pb = if b_src { start_ports[b] } else { end_ports[b] };
+                        if (pa.0 - pb.0).abs() + (pa.1 - pb.1).abs() < 4.0 {
+                            continue;
+                        }
+                        let (cur_dig, cur_tot) = count_ortho_digons_and_crossings(out);
+                        let (ass, ats, _) = edge_sides[a];
+                        let (bss, bts, _) = edge_sides[b];
+                        let ea = &edges[a];
+                        let eb = &edges[b];
+                        let horiz_face = side.is_horizontal();
+                        let mut swapped_pair = false;
+
+                        // 1. Concentric L-turn swap (swaps both ports and penultimate parallel track coords).
+                        if out[a].control_pts.len() >= 4 && out[b].control_pts.len() >= 4 {
+                            let mut ca = out[a].control_pts.clone();
+                            let mut cb = out[b].control_pts.clone();
+                            let la = ca.len();
+                            let lb = cb.len();
+                            let (a_i0, a_i1, a_i2) = if a_src { (0, 1, 2) } else { (la - 1, la - 2, la - 3) };
+                            let (b_i0, b_i1, b_i2) = if b_src { (0, 1, 2) } else { (lb - 1, lb - 2, lb - 3) };
+                            if horiz_face {
+                                let ta_track = ca[a_i1].0;
+                                let tb_track = cb[b_i1].0;
+                                ca[a_i0] = pb;
+                                ca[a_i1] = (tb_track, pb.1);
+                                ca[a_i2].0 = tb_track;
+                                cb[b_i0] = pa;
+                                cb[b_i1] = (ta_track, pa.1);
+                                cb[b_i2].0 = ta_track;
+                            } else {
+                                let ta_track = ca[a_i1].1;
+                                let tb_track = cb[b_i1].1;
+                                ca[a_i0] = pb;
+                                ca[a_i1] = (pb.0, tb_track);
+                                ca[a_i2].1 = tb_track;
+                                cb[b_i0] = pa;
+                                cb[b_i1] = (pa.0, ta_track);
+                                cb[b_i2].1 = ta_track;
+                            }
+                            let ca = simplify_ortho(ca);
+                            let cb = simplify_ortho(cb);
+                            if has_no_hairpin(&ca)
+                                && has_no_hairpin(&cb)
+                                && (ca.len() < 3 || ortho_stubs_ok(&ca, ass, ats, 22.0))
+                                && (cb.len() < 3 || ortho_stubs_ok(&cb, bss, bts, 22.0))
+                                && ortho_path_clear(&ca, ea.from, ea.to, ass, ats, node_rects, padded_nodes)
+                                && ortho_path_clear(&cb, eb.from, eb.to, bss, bts, node_rects, padded_nodes)
+                                && !path_hits_any_rect(&ca, group_headers)
+                                && !path_hits_any_rect(&cb, group_headers)
+                                && !collin_excl_pair(a, b, &ca, out, collin_tol)
+                                && !collin_excl_pair(a, b, &cb, out, collin_tol)
+                                && !two_ortho_collinear(&ca, &cb, collin_tol)
+                            {
+                                let old_a = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ca));
+                                let old_b = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, cb));
+                                let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                                if (ndig, ntot) < (cur_dig, cur_tot) {
+                                    if a_src { start_ports[a] = pb; } else { end_ports[a] = pb; }
+                                    if b_src { start_ports[b] = pa; } else { end_ports[b] = pa; }
+                                    mem_pts[a] = out[a].control_pts.clone();
+                                    mem_pts[b] = out[b].control_pts.clone();
+                                    any_swapped = true;
+                                    swapped_pair = true;
+                                } else {
+                                    out[a] = old_a;
+                                    out[b] = old_b;
+                                }
+                            }
+                        }
+
+                        // 2. Direct port swap fallback.
+                        if !swapped_pair {
+                            let mut ta = out[a].control_pts.clone();
+                            let la = ta.len();
+                            if a_src {
+                                ta[0] = pb;
+                                if horiz_face { ta[1].1 = pb.1; } else { ta[1].0 = pb.0; }
+                            } else {
+                                ta[la - 1] = pb;
+                                if horiz_face { ta[la - 2].1 = pb.1; } else { ta[la - 2].0 = pb.0; }
+                            }
+                            let mut tb = out[b].control_pts.clone();
+                            let lb = tb.len();
+                            if b_src {
+                                tb[0] = pa;
+                                if horiz_face { tb[1].1 = pa.1; } else { tb[1].0 = pa.0; }
+                            } else {
+                                tb[lb - 1] = pa;
+                                if horiz_face { tb[lb - 2].1 = pa.1; } else { tb[lb - 2].0 = pa.0; }
+                            }
+                            let ta = simplify_ortho(ta);
+                            let tb = simplify_ortho(tb);
+                            if has_no_hairpin(&ta)
+                                && has_no_hairpin(&tb)
+                                && (ta.len() < 3 || ortho_stubs_ok(&ta, ass, ats, 22.0))
+                                && (tb.len() < 3 || ortho_stubs_ok(&tb, bss, bts, 22.0))
+                                && ortho_path_clear(&ta, ea.from, ea.to, ass, ats, node_rects, padded_nodes)
+                                && ortho_path_clear(&tb, eb.from, eb.to, bss, bts, node_rects, padded_nodes)
+                                && !path_hits_any_rect(&ta, group_headers)
+                                && !path_hits_any_rect(&tb, group_headers)
+                                && !collin_excl_pair(a, b, &ta, out, collin_tol)
+                                && !collin_excl_pair(a, b, &tb, out, collin_tol)
+                                && !two_ortho_collinear(&ta, &tb, collin_tol)
+                            {
+                                let old_a = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ta));
+                                let old_b = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, tb));
+                                let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                                if (ndig, ntot) < (cur_dig, cur_tot) {
+                                    if a_src { start_ports[a] = pb; } else { end_ports[a] = pb; }
+                                    if b_src { start_ports[b] = pa; } else { end_ports[b] = pa; }
+                                    mem_pts[a] = out[a].control_pts.clone();
+                                    mem_pts[b] = out[b].control_pts.clone();
+                                    any_swapped = true;
+                                } else {
+                                    out[a] = old_a;
+                                    out[b] = old_b;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !any_swapped {
+            break;
+        }
+    }
 }
 
 /// Post-nudge cold pass pushing any orthogonal segment running parallel within `< 12 px` of a
@@ -1559,7 +1796,8 @@ fn push_border_hugging_ortho_edges(
                 }
             }
             let Some(bc) = target_bdr else { continue };
-            for offset in [-22.0f32, 22.0, -18.0, 18.0, -28.0, 28.0] {
+            let mut best_shift: Option<((usize, i32, usize), (f32, f32), (f32, f32), Vec<(f32, f32)>)> = None;
+            for offset in [-22.0f32, 22.0, -18.0, 18.0, -28.0, 28.0, -34.0, 34.0, -15.0, 15.0, -40.0, 40.0] {
                 let new_c = bc + offset;
                 let mut trial = pts.clone();
                 let mut new_sp = start_ports[ei];
@@ -1608,15 +1846,18 @@ fn push_border_hugging_ortho_edges(
                 let new_hug = ortho_path_border_hug_len(&trial, group_boxes, 12.0);
                 let new_cross = count_ortho_trial_crossings(ei, &trial, out);
                 if new_hug + 8.0 < cur_hug && new_cross <= cur_cross {
-                    out[ei] = finalize_ortho(ei, ss, ts, trial.clone());
-                    start_ports[ei] = new_sp;
-                    end_ports[ei] = new_tp;
-                    mem_pts[ei] = trial;
-                    applied = true;
-                    break;
+                    let key = (new_cross, (new_hug * 10.0) as i32, trial.len());
+                    if best_shift.as_ref().map_or(true, |(bk, _, _, _)| key < *bk) {
+                        best_shift = Some((key, new_sp, new_tp, trial));
+                    }
                 }
             }
-            if applied {
+            if let Some((_, new_sp, new_tp, trial)) = best_shift {
+                out[ei] = finalize_ortho(ei, ss, ts, trial.clone());
+                start_ports[ei] = new_sp;
+                end_ports[ei] = new_tp;
+                mem_pts[ei] = trial;
+                applied = true;
                 break;
             }
         }
@@ -1669,6 +1910,7 @@ fn push_border_hugging_ortho_edges(
             let new_cross = count_ortho_trial_crossings(ei, &cand.control_pts, out);
             if new_hug + 8.0 < cur_hug
                 && new_cross <= cur_cross
+                && cand.control_pts.len() <= out[ei].control_pts.len() + 2
                 && has_no_hairpin(&cand.control_pts)
                 && (cand.control_pts.len() < 3 || ortho_stubs_ok(&cand.control_pts, ss, ts, 22.0))
                 && ortho_path_clear(&cand.control_pts, e.from, e.to, ss, ts, node_rects, padded_nodes)
@@ -2124,7 +2366,7 @@ fn route_orthogonal_edge_free_anchors(
     live_loads: &[[usize; 4]],
     face_cap: usize,
     cross_weight: f32,
-    avoid_partner_extra: Option<(usize, f32)>,
+    avoid_edges: &[(usize, f32)],
 ) -> Option<(RoutedEdge, bool, Side, Side, (f32, f32), (f32, f32))> {
     let all_sides = [Side::Right, Side::Left, Side::Bottom, Side::Top];
     let mut s_sides: Vec<Side> = all_sides
@@ -2217,7 +2459,7 @@ fn route_orthogonal_edge_free_anchors(
                 for w in pts.windows(2) {
                     collect_seg_crossed_edges(w[0].0, w[0].1, w[1].0, w[1].1, used_segs, &mut tmp_hits);
                     x_cnt += tmp_hits.len();
-                    if let Some((pe, ppen)) = avoid_partner_extra {
+                    for &(pe, ppen) in avoid_edges {
                         if tmp_hits.contains(&pe) {
                             extra_partner += ppen;
                         }
@@ -2268,7 +2510,7 @@ fn route_orthogonal_edge_free_anchors(
         live_loads,
         hard_hdr,
         cross_weight,
-        avoid_partner_extra,
+        avoid_edges,
     )
     .or_else(|| {
         astar_ortho_free_anchors(
@@ -2288,7 +2530,7 @@ fn route_orthogonal_edge_free_anchors(
             live_loads,
             false,
             cross_weight,
-            avoid_partner_extra,
+            avoid_edges,
         )
     });
 
@@ -2305,7 +2547,7 @@ fn route_orthogonal_edge_free_anchors(
                 for w in pts.windows(2) {
                     collect_seg_crossed_edges(w[0].0, w[0].1, w[1].0, w[1].1, used_segs, &mut tmp_hits);
                     a_cross += tmp_hits.len();
-                    if let Some((pe, ppen)) = avoid_partner_extra {
+                    for &(pe, ppen) in avoid_edges {
                         if tmp_hits.contains(&pe) {
                             a_cost += ppen;
                         }
@@ -2350,7 +2592,7 @@ fn astar_ortho_free_anchors(
     live_loads: &[[usize; 4]],
     hard_block_headers: bool,
     cross_weight: f32,
-    avoid_partner_extra: Option<(usize, f32)>,
+    avoid_edges: &[(usize, f32)],
 ) -> Option<(Side, Side, (f32, f32), (f32, f32), Vec<(f32, f32)>)> {
     let ru = node_rects[u];
     let rv = node_rects[v];
@@ -2373,6 +2615,26 @@ fn astar_ortho_free_anchors(
     for &(_, _, st) in s_cands.iter().chain(t_cands.iter()) {
         xs.push(st.0);
         ys.push(st.1);
+    }
+    if !avoid_edges.is_empty() {
+        let bypass_box = span_box.expand(240.0, 180.0);
+        for seg in used_segs {
+            if avoid_edges.iter().any(|&(ae, _)| ae == seg.ei) {
+                if seg.horiz {
+                    ys.push(seg.ay - 16.0);
+                    ys.push(seg.ay + 16.0);
+                } else {
+                    xs.push(seg.ax - 16.0);
+                    xs.push(seg.ax + 16.0);
+                }
+            }
+        }
+        for r in node_rects {
+            if r.intersects(&bypass_box) {
+                ys.push(r.min_y - 34.0);
+                ys.push(r.max_y + 34.0);
+            }
+        }
     }
     xs.push(global_bounds.min_x - 26.0);
     xs.push(global_bounds.max_x + 26.0);
@@ -2703,9 +2965,9 @@ fn astar_ortho_free_anchors(
                 if first_hit == u32::MAX {
                     first_hit = hei as u32;
                 }
-                if let Some((pe, ppen)) = avoid_partner_extra {
-                    if hei == pe {
-                        cross_cost += ppen;
+                for &(ae, pen) in avoid_edges {
+                    if hei == ae {
+                        cross_cost += pen;
                     }
                 }
                 let mut cur_s = item.state;
@@ -2905,6 +3167,17 @@ fn untangle_node_ports_and_digons(
                     }
                 }
                 let foreign_groups = build_foreign(e);
+                let avoid_list: Vec<(usize, f32)> = (0..m)
+                    .filter(|&oei| {
+                        oei != target
+                            && out[oei].is_ortho
+                            && !edges[oei].is_residual
+                            && edges[oei].from != edges[oei].to
+                            && count_pair_ortho_crossings(&out[target].control_pts, &out[oei].control_pts) >= 2
+                    })
+                    .map(|oei| (oei, 4500.0))
+                    .collect();
+                let _ = partner;
                 if let Some((cand, _, ns, nt, nsp, ntp)) = route_orthogonal_edge_free_anchors(
                     target,
                     e.from,
@@ -2925,7 +3198,7 @@ fn untangle_node_ports_and_digons(
                     &live_loads,
                     face_cap,
                     1250.0,
-                    Some((partner, 4500.0)),
+                    &avoid_list,
                 ) {
                     if (cand.control_pts.len() < 3 || ortho_stubs_ok(&cand.control_pts, ns, nt, 22.0))
                         && port_pitch_ok(e.from, ns, nsp, target, out, edge_sides)
@@ -3026,7 +3299,7 @@ fn untangle_node_ports_and_digons(
                     &live_loads,
                     face_cap,
                     1250.0,
-                    None,
+                    &[],
                 ) {
                     if (cand.control_pts.len() >= 3 && !ortho_stubs_ok(&cand.control_pts, ns, nt, 22.0))
                         || !port_pitch_ok(e.from, ns, nsp, ei, out, edge_sides)
@@ -3413,13 +3686,14 @@ fn untangle_node_ports_and_digons(
                             || !ortho_path_clear(&tb, eb.from, eb.to, bss, bts, node_rects, astar_tight_nodes)
                             || path_hits_any_rect(&ta, group_headers)
                             || path_hits_any_rect(&tb, group_headers)
-                            || ortho_trial_has_immovable_collinear_overlap(a, &ta, out, collin_tol, false)
-                            || ortho_trial_has_immovable_collinear_overlap(b, &tb, out, collin_tol, false)
+                            || collin_excl_pair(a, b, &ta, out, 4.0)
+                            || collin_excl_pair(a, b, &tb, out, 4.0)
+                            || two_ortho_collinear(&ta, &tb, 4.0)
                         {
                             continue;
                         }
-                        let old_a = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ta));
-                        let old_b = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, tb));
+                        let old_a = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ta.clone()));
+                        let old_b = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, tb.clone()));
                         let (ndig, ntot) = count_ortho_digons_and_crossings(out);
                         if (ndig, ntot) < (cur_dig, cur_tot) {
                             if a_src { start_ports[a] = pb; } else { end_ports[a] = pb; }
@@ -3430,6 +3704,68 @@ fn untangle_node_ports_and_digons(
                         } else {
                             out[a] = old_a;
                             out[b] = old_b;
+                            // Concentric L-turn swap: when a crossing pair shares `(node, side)`
+                            // with >= 4 pts each, also swap their penultimate parallel track coord
+                            // so both bends nest concentrically instead of crossing.
+                            if count_pair_ortho_crossings(&out[a].control_pts, &out[b].control_pts) >= 1
+                                && out[a].control_pts.len() >= 4
+                                && out[b].control_pts.len() >= 4
+                            {
+                                let mut ca = out[a].control_pts.clone();
+                                let mut cb = out[b].control_pts.clone();
+                                let la2 = ca.len();
+                                let lb2 = cb.len();
+                                let horiz_face = side.is_horizontal();
+                                let (a_i0, a_i1, a_i2) = if a_src { (0, 1, 2) } else { (la2 - 1, la2 - 2, la2 - 3) };
+                                let (b_i0, b_i1, b_i2) = if b_src { (0, 1, 2) } else { (lb2 - 1, lb2 - 2, lb2 - 3) };
+                                if horiz_face {
+                                    let ta_track = ca[a_i1].0;
+                                    let tb_track = cb[b_i1].0;
+                                    ca[a_i0] = pb;
+                                    ca[a_i1] = (tb_track, pb.1);
+                                    ca[a_i2].0 = tb_track;
+                                    cb[b_i0] = pa;
+                                    cb[b_i1] = (ta_track, pa.1);
+                                    cb[b_i2].0 = ta_track;
+                                } else {
+                                    let ta_track = ca[a_i1].1;
+                                    let tb_track = cb[b_i1].1;
+                                    ca[a_i0] = pb;
+                                    ca[a_i1] = (pb.0, tb_track);
+                                    ca[a_i2].1 = tb_track;
+                                    cb[b_i0] = pa;
+                                    cb[b_i1] = (pa.0, ta_track);
+                                    cb[b_i2].1 = ta_track;
+                                }
+                                let ca = simplify_ortho(ca);
+                                let cb = simplify_ortho(cb);
+                                if has_no_hairpin(&ca)
+                                    && has_no_hairpin(&cb)
+                                    && (ca.len() < 3 || ortho_stubs_ok(&ca, ass, ats, 22.0))
+                                    && (cb.len() < 3 || ortho_stubs_ok(&cb, bss, bts, 22.0))
+                                    && ortho_path_clear(&ca, ea.from, ea.to, ass, ats, node_rects, astar_tight_nodes)
+                                    && ortho_path_clear(&cb, eb.from, eb.to, bss, bts, node_rects, astar_tight_nodes)
+                                    && !path_hits_any_rect(&ca, group_headers)
+                                    && !path_hits_any_rect(&cb, group_headers)
+                                    && !collin_excl_pair(a, b, &ca, out, 4.0)
+                                    && !collin_excl_pair(a, b, &cb, out, 4.0)
+                                    && !two_ortho_collinear(&ca, &cb, 4.0)
+                                {
+                                    let old_a2 = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ca));
+                                    let old_b2 = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, cb));
+                                    let (ndig2, ntot2) = count_ortho_digons_and_crossings(out);
+                                    if (ndig2, ntot2) < (cur_dig, cur_tot) {
+                                        if a_src { start_ports[a] = pb; } else { end_ports[a] = pb; }
+                                        if b_src { start_ports[b] = pa; } else { end_ports[b] = pa; }
+                                        mem_pts[a] = out[a].control_pts.clone();
+                                        mem_pts[b] = out[b].control_pts.clone();
+                                        any_swapped = true;
+                                    } else {
+                                        out[a] = old_a2;
+                                        out[b] = old_b2;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3482,44 +3818,6 @@ fn untangle_node_ports_and_digons(
             cw -= std::f32::consts::TAU;
         }
         cw
-    };
-    let two_ortho_collinear = |p1: &[(f32, f32)], p2: &[(f32, f32)], tol: f32| -> bool {
-        for wa in p1.windows(2) {
-            let ah = (wa[0].1 - wa[1].1).abs() < 1.5;
-            let (ax0, ax1) = (wa[0].0.min(wa[1].0), wa[0].0.max(wa[1].0));
-            let (ay0, ay1) = (wa[0].1.min(wa[1].1), wa[0].1.max(wa[1].1));
-            for wb in p2.windows(2) {
-                let bh = (wb[0].1 - wb[1].1).abs() < 1.5;
-                if ah != bh {
-                    continue;
-                }
-                if ah {
-                    if (wa[0].1 - wb[0].1).abs() < tol
-                        && ax0 < wb[0].0.max(wb[1].0) - 4.0
-                        && ax1 > wb[0].0.min(wb[1].0) + 4.0
-                    {
-                        return true;
-                    }
-                } else if (wa[0].0 - wb[0].0).abs() < tol
-                    && ay0 < wb[0].1.max(wb[1].1) - 4.0
-                    && ay1 > wb[0].1.min(wb[1].1) + 4.0
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-    let collin_excl_pair = |skip_a: usize, skip_b: usize, trial: &[(f32, f32)], out_slice: &[RoutedEdge], tol: f32| -> bool {
-        for (oei, r) in out_slice.iter().enumerate() {
-            if oei == skip_a || oei == skip_b || !r.is_ortho || r.control_pts.len() < 2 {
-                continue;
-            }
-            if two_ortho_collinear(trial, &r.control_pts, tol) {
-                return true;
-            }
-        }
-        false
     };
 
     for _ in 0..3 {
@@ -3621,97 +3919,100 @@ fn untangle_node_ports_and_digons(
                     } else {
                         (eb_ss, side_a, start_ports[b], port_a)
                     };
-
                     let foreign_a = build_foreign(ea);
-                    let (cand_a, _) = route_orthogonal_edge(
-                        a,
-                        ea.from,
-                        ea.to,
-                        new_a_sp,
-                        new_a_tp,
-                        new_a_ss,
-                        new_a_ts,
-                        22.0,
-                        22.0,
-                        ea_res,
-                        0,
-                        node_rects,
-                        padded_nodes,
-                        padded_nodes,
-                        astar_tight_nodes,
-                        group_boxes,
-                        &foreign_a,
-                        group_headers,
-                        group_headers,
-                        global_bounds,
-                        &mut other_segs,
-                        &[],
-                        1250.0,
-                        true,
-                    );
-                    if !has_no_hairpin(&cand_a.control_pts)
-                        || (cand_a.control_pts.len() >= 3 && !ortho_stubs_ok(&cand_a.control_pts, new_a_ss, new_a_ts, 22.0))
-                        || !ortho_path_clear(&cand_a.control_pts, ea.from, ea.to, new_a_ss, new_a_ts, node_rects, astar_tight_nodes)
-                        || path_hits_any_rect(&cand_a.control_pts, group_headers)
-                        || collin_excl_pair(a, b, &cand_a.control_pts, out, 4.0)
-                    {
-                        continue;
-                    }
-
                     let foreign_b = build_foreign(eb);
-                    let (cand_b, _) = route_orthogonal_edge(
-                        b,
-                        eb.from,
-                        eb.to,
-                        new_b_sp,
-                        new_b_tp,
-                        new_b_ss,
-                        new_b_ts,
-                        22.0,
-                        22.0,
-                        eb_res,
-                        0,
-                        node_rects,
-                        padded_nodes,
-                        padded_nodes,
-                        astar_tight_nodes,
-                        group_boxes,
-                        &foreign_b,
-                        group_headers,
-                        group_headers,
-                        global_bounds,
-                        &mut other_segs,
-                        &[],
-                        1250.0,
-                        true,
-                    );
-                    if !has_no_hairpin(&cand_b.control_pts)
-                        || (cand_b.control_pts.len() >= 3 && !ortho_stubs_ok(&cand_b.control_pts, new_b_ss, new_b_ts, 22.0))
-                        || !ortho_path_clear(&cand_b.control_pts, eb.from, eb.to, new_b_ss, new_b_ts, node_rects, astar_tight_nodes)
-                        || path_hits_any_rect(&cand_b.control_pts, group_headers)
-                        || collin_excl_pair(a, b, &cand_b.control_pts, out, 4.0)
-                        || two_ortho_collinear(&cand_a.control_pts, &cand_b.control_pts, 4.0)
-                    {
-                        continue;
+
+                    let variants: Vec<(bool, f32, f32)> = if pair_cross >= 1 && side_a == side_b {
+                        vec![
+                            (true, 22.0, 22.0),
+                            (false, 22.0, 22.0),
+                            (true, 22.0, 40.0),
+                            (false, 22.0, 40.0),
+                            (true, 40.0, 22.0),
+                            (false, 40.0, 22.0),
+                        ]
+                    } else if pair_cross >= 1 {
+                        vec![(true, 22.0, 22.0), (false, 22.0, 22.0)]
+                    } else {
+                        vec![(true, 22.0, 22.0)]
+                    };
+
+                    let mut best_pair: Option<((usize, usize, usize, usize, usize, i32), RoutedEdge, RoutedEdge)> = None;
+                    for (first_is_a, stub_a, stub_b) in variants {
+                        let (a_s_len, a_t_len) = if a_src { (stub_a, 22.0) } else { (22.0, stub_a) };
+                        let (b_s_len, b_t_len) = if b_src { (stub_b, 22.0) } else { (22.0, stub_b) };
+                        let mut segs_var = other_segs.clone();
+                        let (cand_a, cand_b) = if first_is_a {
+                            let (ca, _) = route_orthogonal_edge(
+                                a, ea.from, ea.to, new_a_sp, new_a_tp, new_a_ss, new_a_ts,
+                                a_s_len, a_t_len, ea_res, 0, node_rects, padded_nodes, padded_nodes,
+                                astar_tight_nodes, group_boxes, &foreign_a, group_headers, group_headers,
+                                global_bounds, &mut segs_var, &[], 1250.0, true,
+                            );
+                            let (cb, _) = route_orthogonal_edge(
+                                b, eb.from, eb.to, new_b_sp, new_b_tp, new_b_ss, new_b_ts,
+                                b_s_len, b_t_len, eb_res, 0, node_rects, padded_nodes, padded_nodes,
+                                astar_tight_nodes, group_boxes, &foreign_b, group_headers, group_headers,
+                                global_bounds, &mut segs_var, &[], 1250.0, true,
+                            );
+                            (ca, cb)
+                        } else {
+                            let (cb, _) = route_orthogonal_edge(
+                                b, eb.from, eb.to, new_b_sp, new_b_tp, new_b_ss, new_b_ts,
+                                b_s_len, b_t_len, eb_res, 0, node_rects, padded_nodes, padded_nodes,
+                                astar_tight_nodes, group_boxes, &foreign_b, group_headers, group_headers,
+                                global_bounds, &mut segs_var, &[], 1250.0, true,
+                            );
+                            let (ca, _) = route_orthogonal_edge(
+                                a, ea.from, ea.to, new_a_sp, new_a_tp, new_a_ss, new_a_ts,
+                                a_s_len, a_t_len, ea_res, 0, node_rects, padded_nodes, padded_nodes,
+                                astar_tight_nodes, group_boxes, &foreign_a, group_headers, group_headers,
+                                global_bounds, &mut segs_var, &[], 1250.0, true,
+                            );
+                            (ca, cb)
+                        };
+                        if !has_no_hairpin(&cand_a.control_pts)
+                            || (cand_a.control_pts.len() >= 3 && !ortho_stubs_ok(&cand_a.control_pts, new_a_ss, new_a_ts, 22.0))
+                            || !ortho_path_clear(&cand_a.control_pts, ea.from, ea.to, new_a_ss, new_a_ts, node_rects, astar_tight_nodes)
+                            || path_hits_any_rect(&cand_a.control_pts, group_headers)
+                            || collin_excl_pair(a, b, &cand_a.control_pts, out, 4.0)
+                            || !has_no_hairpin(&cand_b.control_pts)
+                            || (cand_b.control_pts.len() >= 3 && !ortho_stubs_ok(&cand_b.control_pts, new_b_ss, new_b_ts, 22.0))
+                            || !ortho_path_clear(&cand_b.control_pts, eb.from, eb.to, new_b_ss, new_b_ts, node_rects, astar_tight_nodes)
+                            || path_hits_any_rect(&cand_b.control_pts, group_headers)
+                            || collin_excl_pair(a, b, &cand_b.control_pts, out, 4.0)
+                            || two_ortho_collinear(&cand_a.control_pts, &cand_b.control_pts, 4.0)
+                        {
+                            continue;
+                        }
+                        let new_for = count_foreign_hits(&cand_a.control_pts, ea) + count_foreign_hits(&cand_b.control_pts, eb);
+                        let new_uturns = crate::cognitive::count_ortho_u_turns(&cand_a.control_pts)
+                            + crate::cognitive::count_ortho_u_turns(&cand_b.control_pts);
+                        let new_bends = cand_a.control_pts.len().saturating_sub(2)
+                            + cand_b.control_pts.len().saturating_sub(2);
+                        let new_len = cand_a.total_len + cand_b.total_len;
+                        let old_a = std::mem::replace(&mut out[a], cand_a);
+                        let old_b = std::mem::replace(&mut out[b], cand_b);
+                        let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                        let ca_saved = std::mem::replace(&mut out[a], old_a);
+                        let cb_saved = std::mem::replace(&mut out[b], old_b);
+                        let non_worse = ndig <= cur_dig && ntot <= cur_tot && new_for <= cur_for;
+                        let strictly_better = (ndig, ntot, new_for, new_uturns, new_bends)
+                            < (cur_dig, cur_tot, cur_for, cur_uturns, cur_bends)
+                            || ((ndig, ntot, new_for, new_uturns, new_bends)
+                                == (cur_dig, cur_tot, cur_for, cur_uturns, cur_bends)
+                                && new_len + 24.0 < cur_len);
+                        if non_worse && strictly_better {
+                            let key = (ndig, ntot, new_for, new_uturns, new_bends, new_len as i32);
+                            if best_pair.as_ref().map_or(true, |(bk, _, _)| key < *bk) {
+                                best_pair = Some((key, ca_saved, cb_saved));
+                            }
+                        }
                     }
 
-                    let new_for = count_foreign_hits(&cand_a.control_pts, ea) + count_foreign_hits(&cand_b.control_pts, eb);
-                    let new_uturns = crate::cognitive::count_ortho_u_turns(&cand_a.control_pts)
-                        + crate::cognitive::count_ortho_u_turns(&cand_b.control_pts);
-                    let new_bends = cand_a.control_pts.len().saturating_sub(2)
-                        + cand_b.control_pts.len().saturating_sub(2);
-                    let new_len = cand_a.total_len + cand_b.total_len;
-
-                    let old_a = std::mem::replace(&mut out[a], cand_a);
-                    let old_b = std::mem::replace(&mut out[b], cand_b);
-                    let (ndig, ntot) = count_ortho_digons_and_crossings(out);
-                    let non_worse = ndig <= cur_dig && ntot <= cur_tot && new_for <= cur_for;
-                    let strictly_better = (ndig, ntot, new_for, new_uturns, new_bends)
-                        < (cur_dig, cur_tot, cur_for, cur_uturns, cur_bends)
-                        || ((ndig, ntot, new_for, new_uturns, new_bends)
-                            == (cur_dig, cur_tot, cur_for, cur_uturns, cur_bends)
-                            && new_len + 24.0 < cur_len);
-                    if non_worse && strictly_better {
+                    if let Some((_, cand_a, cand_b)) = best_pair {
+                        out[a] = cand_a;
+                        out[b] = cand_b;
                         edge_sides[a] = (new_a_ss, new_a_ts, ea_res);
                         edge_sides[b] = (new_b_ss, new_b_ts, eb_res);
                         start_ports[a] = new_a_sp;
@@ -3727,9 +4028,6 @@ fn untangle_node_ports_and_digons(
                         inc[bi].2 = side_a;
                         inc[bi].3 = port_a;
                         any_swapped = true;
-                    } else {
-                        out[a] = old_a;
-                        out[b] = old_b;
                     }
                 }
             }
@@ -3802,6 +4100,17 @@ fn untangle_node_ports_and_digons(
                     }
                 }
                 let foreign_groups = build_foreign(e);
+                let avoid_list: Vec<(usize, f32)> = (0..m)
+                    .filter(|&oei| {
+                        oei != target
+                            && out[oei].is_ortho
+                            && !edges[oei].is_residual
+                            && edges[oei].from != edges[oei].to
+                            && count_pair_ortho_crossings(&out[target].control_pts, &out[oei].control_pts) >= 2
+                    })
+                    .map(|oei| (oei, 4500.0))
+                    .collect();
+                let _ = partner;
                 if let Some((cand, _, ns, nt, nsp, ntp)) = route_orthogonal_edge_free_anchors(
                     target,
                     e.from,
@@ -3822,7 +4131,7 @@ fn untangle_node_ports_and_digons(
                     &live_loads,
                     face_cap,
                     1250.0,
-                    Some((partner, 4500.0)),
+                    &avoid_list,
                 ) {
                     if (cand.control_pts.len() < 3 || ortho_stubs_ok(&cand.control_pts, ns, nt, 22.0))
                         && port_pitch_ok(e.from, ns, nsp, target, out, edge_sides)

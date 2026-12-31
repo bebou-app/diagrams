@@ -817,3 +817,81 @@ root_h.p2 -> root_j.m1: ref
         "expected axis card gap >= {req:.1} for bidirectional pill, got {gap:.1} (gap_x={gap_x:.1}, gap_y={gap_y:.1})"
     );
 }
+
+#[test]
+fn same_face_approaching_edges_under_group_header_nest_without_crossing() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou preset: clustered
+
+ops_pack: OPS PACK {
+  doc_a: Spec Alpha { icon: agent/doc }
+  doc_b: Spec Beta { icon: agent/doc }
+  doc_c: Spec Gamma { icon: agent/doc }
+  doc_d: Spec Delta { icon: agent/doc }
+}
+
+agent_hub: AGENT HUB {
+  worker_main: Worker Main { icon: agent/bot; class: anchor }
+  worker_aux: Worker Aux { icon: agent/bot }
+  worker_out: Worker Out { icon: agent/bot }
+}
+
+store_out: Output Store { icon: aws/rds; shape: cylinder }
+loop_top: Feedback Loop { icon: agent/loop }
+
+ops_pack.doc_a -> agent_hub.worker_main: alpha
+ops_pack.doc_b -> agent_hub.worker_main: beta
+ops_pack.doc_c -> agent_hub.worker_main: gamma
+ops_pack.doc_d -> agent_hub.worker_out: delta
+loop_top -> agent_hub.worker_main: cycle
+agent_hub.worker_main -> store_out: archive
+agent_hub.worker_out -> agent_hub.worker_main: result
+agent_hub.worker_out -> agent_hub.worker_aux: audio
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (graph, _, routed, _) = eng.inspect();
+    let alpha_ei = graph.edges.iter().position(|e| e.label == "alpha").unwrap();
+    let beta_ei = graph.edges.iter().position(|e| e.label == "beta").unwrap();
+    let alpha_pts = &routed[alpha_ei].control_pts;
+    let beta_pts = &routed[beta_ei].control_pts;
+
+    let mut pair_cross = 0usize;
+    for wa in alpha_pts.windows(2) {
+        let ah = (wa[0].1 - wa[1].1).abs() < 1.5;
+        let av = (wa[0].0 - wa[1].0).abs() < 1.5;
+        for wb in beta_pts.windows(2) {
+            let bh = (wb[0].1 - wb[1].1).abs() < 1.5;
+            let bv = (wb[0].0 - wb[1].0).abs() < 1.5;
+            if ah && bv {
+                let (ax0, ax1) = (wa[0].0.min(wa[1].0), wa[0].0.max(wa[1].0));
+                let (by0, by1) = (wb[0].1.min(wb[1].1), wb[0].1.max(wb[1].1));
+                if wb[0].0 > ax0 + 1.0 && wb[0].0 < ax1 - 1.0 && wa[0].1 > by0 + 1.0 && wa[0].1 < by1 - 1.0 {
+                    pair_cross += 1;
+                }
+            } else if av && bh {
+                let (bx0, bx1) = (wb[0].0.min(wb[1].0), wb[0].0.max(wb[1].0));
+                let (ay0, ay1) = (wa[0].1.min(wa[1].1), wa[0].1.max(wa[1].1));
+                if wa[0].0 > bx0 + 1.0 && wa[0].0 < bx1 - 1.0 && wb[0].1 > ay0 + 1.0 && wb[0].1 < ay1 - 1.0 {
+                    pair_cross += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        pair_cross, 0,
+        "expected 0 crossings between alpha and beta approaching worker_main, got {pair_cross} (alpha={alpha_pts:?}, beta={beta_pts:?})"
+    );
+    assert_eq!(
+        report.short_stub_count, 0,
+        "expected 0 short stubs < 21.5 px, got {}",
+        report.short_stub_count
+    );
+    assert_eq!(
+        report.collinear_overlaps, 0,
+        "expected 0 collinear overlaps, got {}",
+        report.collinear_overlaps
+    );
+}
