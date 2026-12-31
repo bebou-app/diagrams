@@ -158,11 +158,159 @@ impl RoutingMemory {
 
 #[derive(Debug, Clone, Copy)]
 struct SegRecord {
+    ei: usize,
     ax: f32,
     ay: f32,
     bx: f32,
     by: f32,
     horiz: bool,
+}
+
+/// Shared hard stub guard: ensures every bent orthogonal edge (`pts.len() >= 3`) exits and enters
+/// its ports cleanly along the exact face normal for at least `min_stub` px before bending.
+#[inline]
+fn ortho_stubs_ok(pts: &[(f32, f32)], s_side: Side, t_side: Side, min_stub: f32) -> bool {
+    if pts.len() < 3 {
+        return true;
+    }
+    let (snx, sny) = s_side.normal();
+    let (tnx, tny) = t_side.normal();
+    let d0x = pts[1].0 - pts[0].0;
+    let d0y = pts[1].1 - pts[0].1;
+    if d0x * snx + d0y * sny < min_stub || (d0x * sny - d0y * snx).abs() > 0.75 {
+        return false;
+    }
+    let last = pts.len() - 1;
+    let dnx = pts[last - 1].0 - pts[last].0;
+    let dny = pts[last - 1].1 - pts[last].1;
+    dnx * tnx + dny * tny >= min_stub && (dnx * tny - dny * tnx).abs() <= 0.75
+}
+
+/// Count excess digon crossings (`Σ max(0, hits[oei] - 1)`) induced by `pts` against `used`.
+fn count_digon_excess_for_path(pts: &[(f32, f32)], used: &[SegRecord]) -> usize {
+    if pts.len() < 2 || used.is_empty() {
+        return 0;
+    }
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for w in pts.windows(2) {
+        let ax = w[0].0;
+        let ay = w[0].1;
+        let bx = w[1].0;
+        let by = w[1].1;
+        let horiz = (ay - by).abs() < 1.5;
+        if horiz {
+            let (x0, x1) = (ax.min(bx), ax.max(bx));
+            for s in used {
+                if s.horiz {
+                    continue;
+                }
+                let (sy0, sy1) = (s.ay.min(s.by), s.ay.max(s.by));
+                if s.ax > x0 + 3.0 && s.ax < x1 - 3.0 && ay > sy0 + 3.0 && ay < sy1 - 3.0 {
+                    if let Some(entry) = hits.iter_mut().find(|(id, _)| *id == s.ei) {
+                        entry.1 += 1;
+                    } else {
+                        hits.push((s.ei, 1));
+                    }
+                }
+            }
+        } else {
+            let (y0, y1) = (ay.min(by), ay.max(by));
+            for s in used {
+                if !s.horiz {
+                    continue;
+                }
+                let (sx0, sx1) = (s.ax.min(s.bx), s.ax.max(s.bx));
+                if s.ay > y0 + 3.0 && s.ay < y1 - 3.0 && ax > sx0 + 3.0 && ax < sx1 - 3.0 {
+                    if let Some(entry) = hits.iter_mut().find(|(id, _)| *id == s.ei) {
+                        entry.1 += 1;
+                    } else {
+                        hits.push((s.ei, 1));
+                    }
+                }
+            }
+        }
+    }
+    hits.iter().map(|&(_, c)| c.saturating_sub(1)).sum()
+}
+
+/// Push edge indices crossed by segment `(ax, ay)-(bx, by)` into `out`.
+fn collect_seg_crossed_edges(ax: f32, ay: f32, bx: f32, by: f32, used: &[SegRecord], out: &mut Vec<usize>) {
+    out.clear();
+    let horiz = (ay - by).abs() < 1.5;
+    if horiz {
+        let (x0, x1) = (ax.min(bx), ax.max(bx));
+        for s in used {
+            if s.horiz {
+                continue;
+            }
+            let (sy0, sy1) = (s.ay.min(s.by), s.ay.max(s.by));
+            if s.ax > x0 + 3.0 && s.ax < x1 - 3.0 && ay > sy0 + 3.0 && ay < sy1 - 3.0 {
+                out.push(s.ei);
+            }
+        }
+    } else {
+        let (y0, y1) = (ay.min(by), ay.max(by));
+        for s in used {
+            if !s.horiz {
+                continue;
+            }
+            let (sx0, sx1) = (s.ax.min(s.bx), s.ax.max(s.bx));
+            if s.ay > y0 + 3.0 && s.ay < y1 - 3.0 && ax > sx0 + 3.0 && ax < sx1 - 3.0 {
+                out.push(s.ei);
+            }
+        }
+    }
+}
+
+/// Count `(double_crossing_pairs, total_crossings)` across all orthogonal edges.
+fn count_ortho_digons_and_crossings(routed: &[RoutedEdge]) -> (usize, usize) {
+    let mut digons = 0usize;
+    let mut total = 0usize;
+    for i in 0..routed.len() {
+        if !routed[i].is_ortho || routed[i].control_pts.len() < 2 {
+            continue;
+        }
+        for j in (i + 1)..routed.len() {
+            if !routed[j].is_ortho || routed[j].control_pts.len() < 2 {
+                continue;
+            }
+            let c = count_pair_ortho_crossings(&routed[i].control_pts, &routed[j].control_pts);
+            total += c;
+            if c >= 2 {
+                digons += 1;
+            }
+        }
+    }
+    (digons, total)
+}
+
+fn count_pair_ortho_crossings(a_pts: &[(f32, f32)], b_pts: &[(f32, f32)]) -> usize {
+    let mut c = 0usize;
+    for wa in a_pts.windows(2) {
+        let a_h = (wa[0].1 - wa[1].1).abs() < 1.5;
+        let (ax0, ax1) = (wa[0].0.min(wa[1].0), wa[0].0.max(wa[1].0));
+        let (ay0, ay1) = (wa[0].1.min(wa[1].1), wa[0].1.max(wa[1].1));
+        for wb in b_pts.windows(2) {
+            let b_h = (wb[0].1 - wb[1].1).abs() < 1.5;
+            if a_h == b_h {
+                continue;
+            }
+            if a_h {
+                let (by0, by1) = (wb[0].1.min(wb[1].1), wb[0].1.max(wb[1].1));
+                let bx = wb[0].0;
+                if bx > ax0 + 3.0 && bx < ax1 - 3.0 && wa[0].1 > by0 + 3.0 && wa[0].1 < by1 - 3.0 {
+                    c += 1;
+                }
+            } else {
+                let (bx0, bx1) = (wb[0].0.min(wb[1].0), wb[0].0.max(wb[1].0));
+                let by = wb[0].1;
+                if wa[0].0 > bx0 + 3.0 && wa[0].0 < bx1 - 3.0 && by > ay0 + 3.0 && by < ay1 - 3.0 {
+                    c += 1;
+                }
+            }
+        }
+    }
+    c
 }
 
 pub fn route_all_edges(
@@ -185,7 +333,7 @@ pub fn route_all_edges(
     let node_pad = if is_cold && cfg.routing == RoutingMode::Orthogonal { 14.0 } else { 11.0 };
     let fast_tight_pad = if is_cold && cfg.routing == RoutingMode::Orthogonal { 12.5 } else { 8.5 };
     let fast_loose_pad = if is_cold && cfg.routing == RoutingMode::Orthogonal { 16.0 } else { 13.5 };
-    let astar_tight_pad = if is_cold && cfg.routing == RoutingMode::Orthogonal { 6.0 } else { 2.0 };
+    let astar_tight_pad = if is_cold && cfg.routing == RoutingMode::Orthogonal { 8.5 } else { 2.0 };
     let padded_nodes: Vec<Rect> = node_rects.iter().map(|r| r.expand(node_pad, node_pad)).collect();
     let fast_nodes_tight: Vec<Rect> = node_rects.iter().map(|r| r.expand(fast_tight_pad, fast_tight_pad)).collect();
     let fast_nodes_loose: Vec<Rect> = node_rects.iter().map(|r| r.expand(fast_loose_pad, fast_loose_pad)).collect();
@@ -429,6 +577,7 @@ pub fn route_all_edges(
 
     let mut routed: Vec<Option<RoutedEdge>> = vec![None; m];
     let mut used_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
+    let free_face_cap = if balance_hubs { 4usize } else { 6usize };
 
     for ei in order {
         let e = &graph.edges[ei];
@@ -466,6 +615,13 @@ pub fn route_all_edges(
                 } else {
                     Vec::new()
                 };
+                let cw = if is_cold && rich_compound {
+                    1100.0
+                } else if is_cold {
+                    900.0
+                } else {
+                    165.0
+                };
                 let (re, used_fast) = route_orthogonal_edge(
                     ei,
                     e.from,
@@ -489,13 +645,7 @@ pub fn route_all_edges(
                     global_bounds,
                     &mut used_segs,
                     &mem.ortho_pts[ei],
-                    if is_cold && rich_compound {
-                        1100.0
-                    } else if is_cold {
-                        900.0
-                    } else {
-                        165.0
-                    },
+                    cw,
                     is_cold && rich_compound,
                 );
                 mem.ortho_pts[ei] = re.control_pts.clone();
@@ -576,7 +726,7 @@ pub fn route_all_edges(
     // 3b. Cold multi-face L-shape & U-turn re-siding pass:
     //     Upgrades 2+ bend Z-steps and 4–6 bend U-hooks to clean 0/1/2-bend routes on alternative
     //     unblocked faces (respecting the `<= 4` ports/face hub cap) without adding crossings!
-    if is_cold && cfg.routing == RoutingMode::Orthogonal && m <= 100 && balance_hubs {
+    if is_cold && cfg.routing == RoutingMode::Orthogonal && m <= 100 && balance_hubs && cfg.flow_axis != FlowAxis::TopToBottom {
         let is_compound = !graph.groups.is_empty();
         let reside_face_cap = if balance_hubs { 4usize } else { usize::MAX };
         // Rebuild exact live face loads from current `edge_sides`.
@@ -723,8 +873,8 @@ pub fn route_all_edges(
                         direct_cands.push(vec![sp_c, (sp_c.0, tp_c.1), tp_c]);
                         // Also test clean 2-bend Z-shapes ONLY when currently >= 3 bends or has a U-turn.
                         if cur_bends >= 3 || cur_uturns >= 1 {
-                            let s_st = (sp_c.0 + snx * 20.0, sp_c.1 + sny * 20.0);
-                            let t_st = (tp_c.0 + tnx * 20.0, tp_c.1 + tny * 20.0);
+                            let s_st = (sp_c.0 + snx * 22.0, sp_c.1 + sny * 22.0);
+                            let t_st = (tp_c.0 + tnx * 22.0, tp_c.1 + tny * 22.0);
                             let mx = (s_st.0 + t_st.0) * 0.5;
                             let my = (s_st.1 + t_st.1) * 0.5;
                             direct_cands.push(vec![sp_c, s_st, (mx, s_st.1), (mx, t_st.1), t_st, tp_c]);
@@ -744,17 +894,19 @@ pub fn route_all_edges(
                             if b_cnt > cur_bends || (b_cnt == cur_bends && u_cnt >= cur_uturns) {
                                 continue;
                             }
-                            // Strictly verify port departure & arrival normals match (ss, ts).
-                            let d0x = pts[1].0 - pts[0].0;
-                            let d0y = pts[1].1 - pts[0].1;
-                            if d0x * snx + d0y * sny < 8.0 || (d0x * sny - d0y * snx).abs() > 1.0 {
+                            // Strictly verify port departure & arrival normals & >= 22 px stubs match (ss, ts).
+                            if !ortho_stubs_ok(&pts, ss, ts, 22.0) {
                                 continue;
                             }
-                            let last = pts.len() - 1;
-                            let dnx = pts[last - 1].0 - pts[last].0;
-                            let dny = pts[last - 1].1 - pts[last].1;
-                            if dnx * tnx + dny * tny < 8.0 || (dnx * tny - dny * tnx).abs() > 1.0 {
-                                continue;
+                            if pts.len() == 2 {
+                                let d0x = pts[1].0 - pts[0].0;
+                                let d0y = pts[1].1 - pts[0].1;
+                                if d0x * snx + d0y * sny < 8.0 || (d0x * sny - d0y * snx).abs() > 1.0 {
+                                    continue;
+                                }
+                                if -d0x * tnx - d0y * tny < 8.0 {
+                                    continue;
+                                }
                             }
                             if !ortho_path_clear(&pts, e.from, e.to, ss, ts, &node_rects, &fast_nodes_tight)
                                 || path_hits_any_rect(&pts, hdr_check)
@@ -812,10 +964,10 @@ pub fn route_all_edges(
                     let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
                     for (oei, r) in out.iter().enumerate() {
                         if oei != ei {
-                            record_segments(&r.control_pts, &mut other_segs);
+                            record_segments(oei, &r.control_pts, &mut other_segs);
                         }
                     }
-                    let foreign_groups: Vec<Rect> = if n > 24 && !graph.groups.is_empty() {
+                    let foreign_groups: Vec<Rect> = if !graph.groups.is_empty() {
                         graph
                             .groups
                             .iter()
@@ -844,8 +996,8 @@ pub fn route_all_edges(
                             tp_c,
                             ss,
                             ts,
-                            18.0,
-                            18.0,
+                            22.0,
+                            22.0,
                             false,
                             0,
                             &node_rects,
@@ -953,12 +1105,12 @@ pub fn route_all_edges(
                 let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
                 for (oei, r) in out.iter().enumerate() {
                     if oei != ei {
-                        record_segments(&r.control_pts, &mut other_segs);
+                        record_segments(oei, &r.control_pts, &mut other_segs);
                     }
                 }
                 let e = &graph.edges[ei];
                 let (s_side, t_side, residual) = edge_sides[ei];
-                let foreign_groups: Vec<Rect> = if n > 24 && !graph.groups.is_empty() {
+                let foreign_groups: Vec<Rect> = if !graph.groups.is_empty() {
                     graph
                         .groups
                         .iter()
@@ -1053,12 +1205,12 @@ pub fn route_all_edges(
             let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
             for (oei, r) in out.iter().enumerate() {
                 if oei != ei {
-                    record_segments(&r.control_pts, &mut other_segs);
+                    record_segments(oei, &r.control_pts, &mut other_segs);
                 }
             }
             let e = &graph.edges[ei];
             let (s_side, t_side, residual) = edge_sides[ei];
-            let foreign_groups: Vec<Rect> = if n > 24 && !graph.groups.is_empty() {
+            let foreign_groups: Vec<Rect> = if !graph.groups.is_empty() {
                 graph
                     .groups
                     .iter()
@@ -1144,6 +1296,48 @@ pub fn route_all_edges(
         );
     }
 
+    // 3d. Cold post-route perimeter port re-ordering, digon breaker, foreign-group avoidance &
+    //     adjacent-swap pass, followed by direct facing-side upgrade & port sliding.
+    if is_cold && cfg.routing == RoutingMode::Orthogonal && m >= 4 && m <= 100 {
+        untangle_node_ports_and_digons(
+            &mut out,
+            &graph.edges,
+            &graph.groups,
+            &mut edge_sides,
+            &mut start_ports,
+            &mut end_ports,
+            &node_rects,
+            &padded_nodes,
+            &astar_tight_nodes,
+            &layout.group_boxes,
+            &layout.group_headers,
+            global_bounds,
+            &mut mem.ortho_pts,
+            &mut mem.sides,
+            free_face_cap,
+            rich_compound,
+            cfg.flow_axis != FlowAxis::TopToBottom
+                && (rich_compound || balance_hubs || cfg.flow_axis == FlowAxis::None),
+        );
+    }
+    if is_cold && cfg.routing == RoutingMode::Orthogonal && m >= 1 && m <= 100 {
+        upgrade_direct_facing_and_slide_ports(
+            &mut out,
+            &graph.edges,
+            &mut edge_sides,
+            &mut start_ports,
+            &mut end_ports,
+            &node_rects,
+            &padded_nodes,
+            &layout.group_headers,
+            &mut mem.ortho_pts,
+            &mut mem.sides,
+            free_face_cap,
+            10.0,
+            cfg.flow_axis == FlowAxis::TopToBottom,
+        );
+    }
+
     // 4. Smooth cluster-based parallel bus nudging for Orthogonal mode (zero boundary snap!)
     if cfg.routing == RoutingMode::Orthogonal {
         nudge_parallel_ortho_clusters(
@@ -1184,9 +1378,1650 @@ pub fn route_all_edges(
                 true,
             );
         }
+        upgrade_direct_facing_and_slide_ports(
+            &mut out,
+            &graph.edges,
+            &mut edge_sides,
+            &mut start_ports,
+            &mut end_ports,
+            &node_rects,
+            &padded_nodes,
+            &layout.group_headers,
+            &mut mem.ortho_pts,
+            &mut mem.sides,
+            free_face_cap,
+            15.0,
+            cfg.flow_axis == FlowAxis::TopToBottom,
+        );
     }
 
     out
+}
+
+/// Fast cold orthogonal optimizer applied to ALL edges (no truncation):
+/// - Sub-pass A: Direct 0-bend facing-side straight-line upgrade (eliminates tiny Z-steps &
+///   stacked-card U-wraps whenever overlapping facing sides have a clear corridor).
+/// - Sub-pass B: Single-port slide bend reduction (slides an uncrowded endpoint along its own face
+///   within [16%, 84%] to align with the next/prev trunk coordinate, saving 1–2 bends).
+#[allow(clippy::too_many_arguments)]
+fn upgrade_direct_facing_and_slide_ports(
+    out: &mut [RoutedEdge],
+    edges: &[crate::ir::EdgeIR],
+    edge_sides: &mut [(Side, Side, bool)],
+    start_ports: &mut [(f32, f32)],
+    end_ports: &mut [(f32, f32)],
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    group_headers: &[Rect],
+    mem_pts: &mut [Vec<(f32, f32)>],
+    mem_sides: &mut [Option<(Side, Side)>],
+    face_cap: usize,
+    collin_tol: f32,
+    preserve_vertical: bool,
+) {
+    let n = node_rects.len();
+    let m = edges.len();
+    let port_pitch_ok = |node: usize, side: Side, pt: (f32, f32), skip_ei: usize, out_slice: &[RoutedEdge], sides_slice: &[(Side, Side, bool)]| -> bool {
+        let coord = if side.is_horizontal() { pt.1 } else { pt.0 };
+        for (oei, oe) in edges.iter().enumerate() {
+            if oei == skip_ei || !out_slice[oei].is_ortho {
+                continue;
+            }
+            let (oss, ots, _) = sides_slice[oei];
+            if oe.from == node && oss == side {
+                if let Some(p) = out_slice[oei].control_pts.first() {
+                    let oc = if side.is_horizontal() { p.1 } else { p.0 };
+                    if (coord - oc).abs() < 15.0 {
+                        return false;
+                    }
+                }
+            }
+            if oe.to == node && ots == side {
+                if let Some(p) = out_slice[oei].control_pts.last() {
+                    let oc = if side.is_horizontal() { p.1 } else { p.0 };
+                    if (coord - oc).abs() < 15.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+    let count_face_load = |node: usize, side: Side, skip_ei: usize, sides_slice: &[(Side, Side, bool)]| -> usize {
+        let mut cnt = 0usize;
+        for (oei, oe) in edges.iter().enumerate() {
+            if oei == skip_ei {
+                continue;
+            }
+            let (oss, ots, _) = sides_slice[oei];
+            if (oe.from == node && oss == side) || (oe.to == node && ots == side) {
+                cnt += 1;
+            }
+        }
+        cnt
+    };
+
+    // Sub-pass A: Direct 0-bend straight facing-side upgrade.
+    for ei in 0..m {
+        let e = &edges[ei];
+        if !out[ei].is_ortho || e.is_residual || e.from == e.to || out[ei].control_pts.len() < 3 {
+            continue;
+        }
+        let ru = node_rects[e.from];
+        let rv = node_rects[e.to];
+        let (cur_s, cur_t, residual) = edge_sides[ei];
+        let cur_cross = count_ortho_trial_crossings(ei, &out[ei].control_pts, out);
+        let mut upgraded = false;
+
+        // Vertical facing (Bottom -> Top or Top -> Bottom)
+        if ru.max_y < rv.min_y - 6.0 || rv.max_y < ru.min_y - 6.0 {
+            let (ss, ts, sy, ty) = if ru.max_y < rv.min_y - 6.0 {
+                (Side::Bottom, Side::Top, ru.max_y, rv.min_y)
+            } else {
+                (Side::Top, Side::Bottom, ru.min_y, rv.max_y)
+            };
+            let min_w = ru.width().min(rv.width()).max(1.0);
+            let x_lo = ru.min_x.max(rv.min_x) + 0.16 * min_w;
+            let x_hi = ru.max_x.min(rv.max_x) - 0.16 * min_w;
+            let s_ok = ss == cur_s || count_face_load(e.from, ss, ei, edge_sides) < face_cap;
+            let t_ok = ts == cur_t || count_face_load(e.to, ts, ei, edge_sides) < face_cap;
+            if x_lo <= x_hi && s_ok && t_ok {
+                let mid = (x_lo + x_hi) * 0.5;
+                let span = (x_hi - x_lo) * 0.5;
+                let cands = [mid, mid - span * 0.45, mid + span * 0.45, x_lo, x_hi];
+                for x in cands {
+                    let sp = (x, sy);
+                    let tp = (x, ty);
+                    let trial = vec![sp, tp];
+                    if !port_pitch_ok(e.from, ss, sp, ei, out, edge_sides)
+                        || !port_pitch_ok(e.to, ts, tp, ei, out, edge_sides)
+                        || !ortho_path_clear(&trial, e.from, e.to, ss, ts, node_rects, padded_nodes)
+                        || path_hits_any_rect(&trial, group_headers)
+                        || ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, collin_tol, true)
+                    {
+                        continue;
+                    }
+                    if count_ortho_trial_crossings(ei, &trial, out) <= cur_cross {
+                        out[ei] = finalize_ortho(ei, ss, ts, trial.clone());
+                        edge_sides[ei] = (ss, ts, residual);
+                        start_ports[ei] = sp;
+                        end_ports[ei] = tp;
+                        mem_pts[ei] = trial;
+                        mem_sides[ei] = Some((ss, ts));
+                        upgraded = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if upgraded {
+            continue;
+        }
+        // Horizontal facing (Right -> Left or Left -> Right)
+        if (!preserve_vertical || (cur_s.is_horizontal() && cur_t.is_horizontal()))
+            && (ru.max_x < rv.min_x - 6.0 || rv.max_x < ru.min_x - 6.0)
+        {
+            let (ss, ts, sx, tx) = if ru.max_x < rv.min_x - 6.0 {
+                (Side::Right, Side::Left, ru.max_x, rv.min_x)
+            } else {
+                (Side::Left, Side::Right, ru.min_x, rv.max_x)
+            };
+            let min_h = ru.height().min(rv.height()).max(1.0);
+            let y_lo = ru.min_y.max(rv.min_y) + 0.16 * min_h;
+            let y_hi = ru.max_y.min(rv.max_y) - 0.16 * min_h;
+            let s_ok = ss == cur_s || count_face_load(e.from, ss, ei, edge_sides) < face_cap;
+            let t_ok = ts == cur_t || count_face_load(e.to, ts, ei, edge_sides) < face_cap;
+            if y_lo <= y_hi && s_ok && t_ok {
+                let mid = (y_lo + y_hi) * 0.5;
+                let span = (y_hi - y_lo) * 0.5;
+                let cands = [mid, mid - span * 0.45, mid + span * 0.45, y_lo, y_hi];
+                for y in cands {
+                    let sp = (sx, y);
+                    let tp = (tx, y);
+                    let trial = vec![sp, tp];
+                    if !port_pitch_ok(e.from, ss, sp, ei, out, edge_sides)
+                        || !port_pitch_ok(e.to, ts, tp, ei, out, edge_sides)
+                        || !ortho_path_clear(&trial, e.from, e.to, ss, ts, node_rects, padded_nodes)
+                        || path_hits_any_rect(&trial, group_headers)
+                        || ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, collin_tol, true)
+                    {
+                        continue;
+                    }
+                    if count_ortho_trial_crossings(ei, &trial, out) <= cur_cross {
+                        out[ei] = finalize_ortho(ei, ss, ts, trial.clone());
+                        edge_sides[ei] = (ss, ts, residual);
+                        start_ports[ei] = sp;
+                        end_ports[ei] = tp;
+                        mem_pts[ei] = trial;
+                        mem_sides[ei] = Some((ss, ts));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sub-pass B: Single-port slide bend reduction (collapses 3-segment Z-jogs into 1-bend L-shapes!).
+    for ei in 0..m {
+        let e = &edges[ei];
+        if !out[ei].is_ortho || e.is_residual || e.from == e.to || out[ei].control_pts.len() < 4 {
+            continue;
+        }
+        let ru = node_rects[e.from];
+        let rv = node_rects[e.to];
+        let (ss, ts, _) = edge_sides[ei];
+        let pts = out[ei].control_pts.clone();
+        let cur_bends = pts.len().saturating_sub(2);
+        let cur_cross = count_ortho_trial_crossings(ei, &pts, out);
+        let s_load = count_face_load(e.from, ss, ei, edge_sides) + 1;
+        let t_load = count_face_load(e.to, ts, ei, edge_sides) + 1;
+
+        let mut best: Option<(usize, usize, Vec<(f32, f32)>, (f32, f32), (f32, f32))> = None;
+
+        // Try sliding source port to match pts[2]
+        if s_load <= 2 {
+            let (lo, hi) = if ss.is_horizontal() {
+                (ru.min_y + 0.16 * ru.height(), ru.max_y - 0.16 * ru.height())
+            } else {
+                (ru.min_x + 0.16 * ru.width(), ru.max_x - 0.16 * ru.width())
+            };
+            let target_c = if ss.is_horizontal() { pts[2].1 } else { pts[2].0 };
+            if target_c >= lo && target_c <= hi {
+                let sp_new = match ss {
+                    Side::Right => (ru.max_x, target_c),
+                    Side::Left => (ru.min_x, target_c),
+                    Side::Bottom => (target_c, ru.max_y),
+                    Side::Top => (target_c, ru.min_y),
+                };
+                if port_pitch_ok(e.from, ss, sp_new, ei, out, edge_sides) {
+                    let mut raw = Vec::with_capacity(pts.len() - 1);
+                    raw.push(sp_new);
+                    raw.extend_from_slice(&pts[2..]);
+                    let trial = simplify_ortho(raw);
+                    let nb = trial.len().saturating_sub(2);
+                    if nb < cur_bends
+                        && has_no_hairpin(&trial)
+                        && (trial.len() < 3 || ortho_stubs_ok(&trial, ss, ts, 22.0))
+                        && ortho_path_clear(&trial, e.from, e.to, ss, ts, node_rects, padded_nodes)
+                        && !path_hits_any_rect(&trial, group_headers)
+                        && !ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, 6.0, true)
+                    {
+                        let nc = count_ortho_trial_crossings(ei, &trial, out);
+                        if nc <= cur_cross {
+                            best = Some((nb, nc, trial, sp_new, end_ports[ei]));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Try sliding target port to match pts[len-3]
+        if t_load <= 2 {
+            let idx = pts.len() - 3;
+            let (lo, hi) = if ts.is_horizontal() {
+                (rv.min_y + 0.16 * rv.height(), rv.max_y - 0.16 * rv.height())
+            } else {
+                (rv.min_x + 0.16 * rv.width(), rv.max_x - 0.16 * rv.width())
+            };
+            let target_c = if ts.is_horizontal() { pts[idx].1 } else { pts[idx].0 };
+            if target_c >= lo && target_c <= hi {
+                let tp_new = match ts {
+                    Side::Right => (rv.max_x, target_c),
+                    Side::Left => (rv.min_x, target_c),
+                    Side::Bottom => (target_c, rv.max_y),
+                    Side::Top => (target_c, rv.min_y),
+                };
+                if port_pitch_ok(e.to, ts, tp_new, ei, out, edge_sides) {
+                    let mut raw = Vec::with_capacity(pts.len() - 1);
+                    raw.extend_from_slice(&pts[..=idx]);
+                    raw.push(tp_new);
+                    let trial = simplify_ortho(raw);
+                    let nb = trial.len().saturating_sub(2);
+                    if nb < cur_bends
+                        && has_no_hairpin(&trial)
+                        && (trial.len() < 3 || ortho_stubs_ok(&trial, ss, ts, 22.0))
+                        && ortho_path_clear(&trial, e.from, e.to, ss, ts, node_rects, padded_nodes)
+                        && !path_hits_any_rect(&trial, group_headers)
+                        && !ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, 6.0, true)
+                    {
+                        let nc = count_ortho_trial_crossings(ei, &trial, out);
+                        if nc <= cur_cross && best.as_ref().map_or(true, |(bb, bc, _, _, _)| (nb, nc) < (*bb, *bc)) {
+                            best = Some((nb, nc, trial, start_ports[ei], tp_new));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, _, trial, nsp, ntp)) = best {
+            out[ei] = finalize_ortho(ei, ss, ts, trial.clone());
+            start_ports[ei] = nsp;
+            end_ports[ei] = ntp;
+            mem_pts[ei] = trial;
+            continue;
+        }
+
+        // Sub-pass B2: Direct 1-bend L-shape perpendicular-face upgrade (e.g. Bottom->Left or
+        // Right->Top) eliminates 2-bend Z-jogs like `trainer -> worker` cleanly!
+        if cur_bends >= 2 && !preserve_vertical {
+            let mut best_l: Option<(usize, f32, Side, Side, (f32, f32), (f32, f32), Vec<(f32, f32)>)> = None;
+            let (cur_s, cur_t, residual) = edge_sides[ei];
+            let s_opts = [
+                (Side::Bottom, (ru.cx(), ru.max_y)),
+                (Side::Top, (ru.cx(), ru.min_y)),
+                (Side::Right, (ru.max_x, ru.cy())),
+                (Side::Left, (ru.min_x, ru.cy())),
+            ];
+            let t_opts = [
+                (Side::Bottom, (rv.cx(), rv.max_y)),
+                (Side::Top, (rv.cx(), rv.min_y)),
+                (Side::Right, (rv.max_x, rv.cy())),
+                (Side::Left, (rv.min_x, rv.cy())),
+            ];
+            for &(ns, nsp) in &s_opts {
+                let ns_ok = ns == cur_s || count_face_load(e.from, ns, ei, edge_sides) < face_cap;
+                if !ns_ok || !port_pitch_ok(e.from, ns, nsp, ei, out, edge_sides) {
+                    continue;
+                }
+                for &(nt, ntp) in &t_opts {
+                    if ns.is_horizontal() == nt.is_horizontal() {
+                        continue;
+                    }
+                    let nt_ok = nt == cur_t || count_face_load(e.to, nt, ei, edge_sides) < face_cap;
+                    if !nt_ok || !port_pitch_ok(e.to, nt, ntp, ei, out, edge_sides) {
+                        continue;
+                    }
+                    // Unique L-corner determined by exit/entry normals.
+                    let corner = if ns.is_horizontal() {
+                        (ntp.0, nsp.1)
+                    } else {
+                        (nsp.0, ntp.1)
+                    };
+                    let trial = vec![nsp, corner, ntp];
+                    if !has_no_hairpin(&trial)
+                        || !ortho_stubs_ok(&trial, ns, nt, 22.0)
+                        || !ortho_path_clear(&trial, e.from, e.to, ns, nt, node_rects, padded_nodes)
+                        || path_hits_any_rect(&trial, group_headers)
+                        || ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, collin_tol, true)
+                    {
+                        continue;
+                    }
+                    let nc = count_ortho_trial_crossings(ei, &trial, out);
+                    let len = (corner.0 - nsp.0).abs()
+                        + (corner.1 - nsp.1).abs()
+                        + (ntp.0 - corner.0).abs()
+                        + (ntp.1 - corner.1).abs();
+                    if nc <= cur_cross
+                        && best_l.as_ref().map_or(true, |(bc, bl, _, _, _, _, _)| (nc, len) < (*bc, *bl))
+                    {
+                        best_l = Some((nc, len, ns, nt, nsp, ntp, trial));
+                    }
+                }
+            }
+            if let Some((_, _, ns, nt, nsp, ntp, trial)) = best_l {
+                out[ei] = finalize_ortho(ei, ns, nt, trial.clone());
+                edge_sides[ei] = (ns, nt, residual);
+                start_ports[ei] = nsp;
+                end_ports[ei] = ntp;
+                mem_pts[ei] = trial;
+                mem_sides[ei] = Some((ns, nt));
+            }
+        }
+    }
+    let _ = n;
+}
+
+/// Generate up to 3 open candidate anchor positions along a node face avoiding already-placed ports.
+fn collect_face_anchor_candidates(
+    node: usize,
+    side: Side,
+    skip_ei: usize,
+    node_rects: &[Rect],
+    edges: &[crate::ir::EdgeIR],
+    routed: &[Option<RoutedEdge>],
+    edge_sides: &[(Side, Side, bool)],
+    max_cands: usize,
+) -> Vec<(f32, f32)> {
+    let r = node_rects[node];
+    let mut occupied: Vec<f32> = Vec::new();
+    for (oei, oe) in edges.iter().enumerate() {
+        if oei == skip_ei {
+            continue;
+        }
+        let Some(ref ro) = routed[oei] else { continue };
+        let (oss, ots, _) = edge_sides[oei];
+        if oe.from == node && oss == side {
+            if let Some(p) = ro.control_pts.first() {
+                occupied.push(if side.is_horizontal() { p.1 } else { p.0 });
+            }
+        }
+        if oe.to == node && ots == side {
+            if let Some(p) = ro.control_pts.last() {
+                occupied.push(if side.is_horizontal() { p.1 } else { p.0 });
+            }
+        }
+    }
+    let (lo, hi, center) = if side.is_horizontal() {
+        (r.min_y + 0.16 * r.height(), r.max_y - 0.16 * r.height(), r.cy())
+    } else {
+        (r.min_x + 0.16 * r.width(), r.max_x - 0.16 * r.width(), r.cx())
+    };
+    let span = (hi - lo).max(0.0);
+    let raw_coords = [center, center - 0.28 * span, center + 0.28 * span, lo, hi];
+    let mut chosen: Vec<f32> = Vec::with_capacity(max_cands);
+    for c in raw_coords {
+        if chosen.len() >= max_cands {
+            break;
+        }
+        let ok_occ = occupied.iter().all(|&o| (c - o).abs() >= 15.5);
+        let ok_self = chosen.iter().all(|&o| (c - o).abs() >= 12.0);
+        if ok_occ && ok_self {
+            chosen.push(c);
+        }
+    }
+    if chosen.is_empty() {
+        // Pick the single coordinate maximizing distance to occupied ports (fallback if tight).
+        let mut best_c = center;
+        let mut best_d = -1.0f32;
+        for step in 0..=8 {
+            let c = lo + span * (step as f32 / 8.0);
+            let md = occupied.iter().map(|&o| (c - o).abs()).fold(f32::INFINITY, f32::min);
+            if md > best_d {
+                best_d = md;
+                best_c = c;
+            }
+        }
+        if best_d >= 11.0 {
+            chosen.push(best_c);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|coord| match side {
+            Side::Right => (r.max_x, coord),
+            Side::Left => (r.min_x, coord),
+            Side::Bottom => (coord, r.max_y),
+            Side::Top => (coord, r.min_y),
+        })
+        .collect()
+}
+
+/// Free-Anchor Multi-Source / Multi-Sink Orthogonal Router:
+/// Simultaneously chooses `(s_side, s_port, path, t_port, t_side)` across all open faces to
+/// minimize crossings, digons (`+3000`), bends, U-turns (`+240`), and face congestion, enforcing
+/// `>= 22 px` port stubs on every bent edge.
+#[allow(clippy::too_many_arguments)]
+fn route_orthogonal_edge_free_anchors(
+    ei: usize,
+    u: usize,
+    v: usize,
+    pref_s: Side,
+    pref_t: Side,
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    astar_tight_nodes: &[Rect],
+    group_boxes: &[Rect],
+    foreign_groups: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+    used_segs: &mut Vec<SegRecord>,
+    routed: &[Option<RoutedEdge>],
+    edges: &[crate::ir::EdgeIR],
+    edge_sides: &[(Side, Side, bool)],
+    live_loads: &[[usize; 4]],
+    face_cap: usize,
+    cross_weight: f32,
+    avoid_partner_extra: Option<(usize, f32)>,
+) -> Option<(RoutedEdge, bool, Side, Side, (f32, f32), (f32, f32))> {
+    let all_sides = [Side::Right, Side::Left, Side::Bottom, Side::Top];
+    let mut s_sides: Vec<Side> = all_sides
+        .iter()
+        .copied()
+        .filter(|&s| live_loads[u][s as usize] < face_cap)
+        .collect();
+    if s_sides.is_empty() {
+        let min_l = all_sides.iter().map(|&s| live_loads[u][s as usize]).min().unwrap_or(0);
+        s_sides = all_sides.iter().copied().filter(|&s| live_loads[u][s as usize] == min_l).collect();
+    }
+    let mut t_sides: Vec<Side> = all_sides
+        .iter()
+        .copied()
+        .filter(|&s| live_loads[v][s as usize] < face_cap)
+        .collect();
+    if t_sides.is_empty() {
+        let min_l = all_sides.iter().map(|&s| live_loads[v][s as usize]).min().unwrap_or(0);
+        t_sides = all_sides.iter().copied().filter(|&s| live_loads[v][s as usize] == min_l).collect();
+    }
+
+    let mut s_cands: Vec<(Side, (f32, f32), (f32, f32))> = Vec::with_capacity(12);
+    for &ss in &s_sides {
+        let (nx, ny) = ss.normal();
+        for sp in collect_face_anchor_candidates(u, ss, ei, node_rects, edges, routed, edge_sides, 3) {
+            let st = (sp.0 + nx * 22.0, sp.1 + ny * 22.0);
+            s_cands.push((ss, sp, st));
+        }
+    }
+    let mut t_cands: Vec<(Side, (f32, f32), (f32, f32))> = Vec::with_capacity(12);
+    for &ts in &t_sides {
+        let (nx, ny) = ts.normal();
+        for tp in collect_face_anchor_candidates(v, ts, ei, node_rects, edges, routed, edge_sides, 3) {
+            let st = (tp.0 + nx * 22.0, tp.1 + ny * 22.0);
+            t_cands.push((ts, tp, st));
+        }
+    }
+    if s_cands.is_empty() || t_cands.is_empty() {
+        return None;
+    }
+
+    let ru = node_rects[u];
+    let rv = node_rects[v];
+    let dx_uv = rv.cx() - ru.cx();
+    let dy_uv = rv.cy() - ru.cy();
+    let align_pen = |side: Side, is_src: bool| -> f32 {
+        let (nx, ny) = side.normal();
+        let d = (dx_uv * nx + dy_uv * ny) * if is_src { 1.0 } else { -1.0 };
+        if d < -20.0 { 38.0 } else if d < 0.0 { 14.0 } else { 0.0 }
+    };
+
+    // Phase A: Fast 0-bend straight & 1-bend L-shape scan across ALL (s_cand, t_cand) pairs.
+    let mut best_fast: Option<(f32, usize, Side, Side, (f32, f32), (f32, f32), Vec<(f32, f32)>)> = None;
+    for &(ss, sp, _) in &s_cands {
+        let s_pen = live_loads[u][ss as usize] as f32 * 55.0
+            + align_pen(ss, true)
+            + if ss == pref_s { -12.0 } else { 0.0 };
+        for &(ts, tp, _) in &t_cands {
+            let t_pen = live_loads[v][ts as usize] as f32 * 55.0
+                + align_pen(ts, false)
+                + if ts == pref_t { -12.0 } else { 0.0 };
+            let mut raw_list: [Option<Vec<(f32, f32)>>; 3] = [None, None, None];
+            if (sp.0 - tp.0).abs() < 1.5 || (sp.1 - tp.1).abs() < 1.5 {
+                let (snx, sny) = ss.normal();
+                let (tnx, tny) = ts.normal();
+                let dx = tp.0 - sp.0;
+                let dy = tp.1 - sp.1;
+                if dx * snx + dy * sny > 2.0 && -dx * tnx - dy * tny > 2.0 {
+                    raw_list[0] = Some(vec![sp, tp]);
+                }
+            }
+            raw_list[1] = Some(vec![sp, (tp.0, sp.1), tp]);
+            raw_list[2] = Some(vec![sp, (sp.0, tp.1), tp]);
+            for raw in raw_list.into_iter().flatten() {
+                let pts = simplify_ortho(raw);
+                if pts.len() < 2 || !has_no_hairpin(&pts) {
+                    continue;
+                }
+                if pts.len() >= 3 && !ortho_stubs_ok(&pts, ss, ts, 22.0) {
+                    continue;
+                }
+                if !ortho_path_clear(&pts, u, v, ss, ts, node_rects, padded_nodes)
+                    || path_hits_any_rect(&pts, group_headers)
+                {
+                    continue;
+                }
+                let mut x_cnt = 0usize;
+                let mut extra_partner = 0.0f32;
+                let mut tmp_hits = Vec::new();
+                for w in pts.windows(2) {
+                    collect_seg_crossed_edges(w[0].0, w[0].1, w[1].0, w[1].1, used_segs, &mut tmp_hits);
+                    x_cnt += tmp_hits.len();
+                    if let Some((pe, ppen)) = avoid_partner_extra {
+                        if tmp_hits.contains(&pe) {
+                            extra_partner += ppen;
+                        }
+                    }
+                }
+                let collin_pen = if pts
+                    .windows(2)
+                    .any(|w| seg_overlaps_used_tol(w[0].0, w[0].1, w[1].0, w[1].1, used_segs, 2.5))
+                {
+                    450.0
+                } else {
+                    0.0
+                };
+                let cost = score_ortho_path(&pts, group_headers, used_segs, &[], cross_weight, node_rects.len() > 24)
+                    + s_pen
+                    + t_pen
+                    + extra_partner
+                    + collin_pen;
+                if best_fast.as_ref().map_or(true, |(bc, _, _, _, _, _, _)| cost < *bc) {
+                    best_fast = Some((cost, x_cnt, ss, ts, sp, tp, pts));
+                }
+            }
+        }
+    }
+
+    // Immediate commit if a clean 0-crossing 0/1-bend direct wire exists across any open face pair.
+    if let Some((_, 0, ss, ts, sp, tp, pts)) = best_fast.clone() {
+        record_segments(ei, &pts, used_segs);
+        return Some((finalize_ortho(ei, ss, ts, pts), true, ss, ts, sp, tp));
+    }
+
+    // Phase B: Single-wave Multi-Source / Multi-Sink Hanan A* over all candidate anchors.
+    let hard_hdr = node_rects.len() > 24;
+    let astar_res = astar_ortho_free_anchors(
+        &s_cands,
+        &t_cands,
+        pref_s,
+        pref_t,
+        u,
+        v,
+        node_rects,
+        padded_nodes,
+        group_boxes,
+        foreign_groups,
+        group_headers,
+        global_bounds,
+        used_segs,
+        live_loads,
+        hard_hdr,
+        cross_weight,
+        avoid_partner_extra,
+    )
+    .or_else(|| {
+        astar_ortho_free_anchors(
+            &s_cands,
+            &t_cands,
+            pref_s,
+            pref_t,
+            u,
+            v,
+            node_rects,
+            astar_tight_nodes,
+            group_boxes,
+            foreign_groups,
+            group_headers,
+            global_bounds,
+            used_segs,
+            live_loads,
+            false,
+            cross_weight,
+            avoid_partner_extra,
+        )
+    });
+
+    if let Some((ss, ts, sp, tp, pts)) = astar_res {
+        if pts.len() < 3 || ortho_stubs_ok(&pts, ss, ts, 22.0) {
+            if let Some((f_cost, f_cross, fs, ft, fsp, ftp, fpts)) = best_fast {
+                let mut a_cost = score_ortho_path(&pts, group_headers, used_segs, &[], cross_weight, node_rects.len() > 24)
+                    + live_loads[u][ss as usize] as f32 * 55.0
+                    + live_loads[v][ts as usize] as f32 * 55.0
+                    + align_pen(ss, true)
+                    + align_pen(ts, false);
+                let mut a_cross = 0usize;
+                let mut tmp_hits = Vec::new();
+                for w in pts.windows(2) {
+                    collect_seg_crossed_edges(w[0].0, w[0].1, w[1].0, w[1].1, used_segs, &mut tmp_hits);
+                    a_cross += tmp_hits.len();
+                    if let Some((pe, ppen)) = avoid_partner_extra {
+                        if tmp_hits.contains(&pe) {
+                            a_cost += ppen;
+                        }
+                    }
+                }
+                let a_collin = pts
+                    .windows(2)
+                    .any(|w| seg_overlaps_used_tol(w[0].0, w[0].1, w[1].0, w[1].1, used_segs, 2.5));
+                if (f_cross == 0 && (a_cross > 0 || a_collin)) || f_cost <= a_cost {
+                    record_segments(ei, &fpts, used_segs);
+                    return Some((finalize_ortho(ei, fs, ft, fpts), true, fs, ft, fsp, ftp));
+                }
+            }
+            record_segments(ei, &pts, used_segs);
+            return Some((finalize_ortho(ei, ss, ts, pts), false, ss, ts, sp, tp));
+        }
+    }
+
+    if let Some((_, _, ss, ts, sp, tp, pts)) = best_fast {
+        record_segments(ei, &pts, used_segs);
+        return Some((finalize_ortho(ei, ss, ts, pts), true, ss, ts, sp, tp));
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn astar_ortho_free_anchors(
+    s_cands: &[(Side, (f32, f32), (f32, f32))],
+    t_cands: &[(Side, (f32, f32), (f32, f32))],
+    pref_s: Side,
+    pref_t: Side,
+    u: usize,
+    v: usize,
+    node_rects: &[Rect],
+    obstacles: &[Rect],
+    group_boxes: &[Rect],
+    foreign_groups: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+    used_segs: &[SegRecord],
+    live_loads: &[[usize; 4]],
+    hard_block_headers: bool,
+    cross_weight: f32,
+    avoid_partner_extra: Option<(usize, f32)>,
+) -> Option<(Side, Side, (f32, f32), (f32, f32), Vec<(f32, f32)>)> {
+    let ru = node_rects[u];
+    let rv = node_rects[v];
+    let span_box = Rect::new(
+        ru.min_x.min(rv.min_x),
+        ru.min_y.min(rv.min_y),
+        ru.max_x.max(rv.max_x),
+        ru.max_y.max(rv.max_y),
+    );
+    let (mut xs, mut ys) = build_local_hanan_axes(
+        (ru.cx(), ru.cy()),
+        (rv.cx(), rv.cy()),
+        node_rects,
+        group_boxes,
+        foreign_groups,
+        group_headers,
+        global_bounds,
+    );
+    for &(_, _, st) in s_cands.iter().chain(t_cands.iter()) {
+        xs.push(st.0);
+        ys.push(st.1);
+    }
+    xs.push(global_bounds.min_x - 26.0);
+    xs.push(global_bounds.max_x + 26.0);
+    ys.push(global_bounds.min_y - 26.0);
+    ys.push(global_bounds.max_y + 26.0);
+    xs.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 2.0);
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() < 2.0);
+    let nx = xs.len();
+    let ny = ys.len();
+    if nx < 2 || ny < 2 {
+        return None;
+    }
+
+    let grid_bounds = Rect::new(xs[0], ys[0], xs[nx - 1], ys[ny - 1]);
+    let u_box = ru.expand(-0.5, -0.5);
+    let v_box = rv.expand(-0.5, -0.5);
+    let local_obs: Vec<Rect> = obstacles
+        .iter()
+        .enumerate()
+        .filter(|&(k, r)| k != u && k != v && r.intersects(&grid_bounds))
+        .map(|(_, &r)| r)
+        .collect();
+    let eb = grid_bounds.expand(26.0, 26.0);
+    let local_used: Vec<SegRecord> = used_segs
+        .iter()
+        .filter(|s| {
+            let sx0 = s.ax.min(s.bx);
+            let sx1 = s.ax.max(s.bx);
+            let sy0 = s.ay.min(s.by);
+            let sy1 = s.ay.max(s.by);
+            sx1 >= eb.min_x && sx0 <= eb.max_x && sy1 >= eb.min_y && sy0 <= eb.max_y
+        })
+        .map(|s| SegRecord {
+            ei: s.ei,
+            ax: s.ax,
+            ay: s.ay,
+            bx: s.bx,
+            by: s.by,
+            horiz: s.horiz,
+        })
+        .collect();
+
+    // Map target stub grid cells -> best target candidate index.
+    let mut goal_map: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut t_coords: Vec<(f32, f32)> = Vec::with_capacity(t_cands.len());
+    for (ti_c, &(ts, tp, st)) in t_cands.iter().enumerate() {
+        let gi = nearest_idx(&xs, st.0);
+        let gj = nearest_idx(&ys, st.1);
+        let gx = xs[gi];
+        let gy = ys[gj];
+        // Stub line from tp to (gx, gy) must be clear and outside obstacles.
+        if local_obs.iter().any(|ob| ob.contains_point(gx, gy) || segment_intersects_rect(tp.0, tp.1, gx, gy, *ob)) {
+            continue;
+        }
+        let _ = ts;
+        goal_map.entry((gi, gj)).or_default().push(ti_c);
+        t_coords.push((gx, gy));
+    }
+    if goal_map.is_empty() {
+        return None;
+    }
+
+    let min_h_to_goals = |x: f32, y: f32| -> f32 {
+        t_coords
+            .iter()
+            .map(|&(gx, gy)| (x - gx).abs() + (y - gy).abs())
+            .fold(f32::INFINITY, f32::min)
+    };
+
+    #[derive(Clone, Copy)]
+    struct HeapItem {
+        f: f32,
+        g: f32,
+        state: usize,
+    }
+    impl PartialEq for HeapItem {
+        fn eq(&self, other: &Self) -> bool { self.f == other.f }
+    }
+    impl Eq for HeapItem {}
+    impl PartialOrd for HeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    }
+    impl Ord for HeapItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal)
+        }
+    }
+
+    let total_states = nx * ny * 3;
+    let mut g_score = vec![f32::INFINITY; total_states];
+    let mut parent = vec![u32::MAX; total_states];
+    let mut start_cand_of = vec![u8::MAX; total_states];
+    let mut crossed_ei = vec![u32::MAX; total_states];
+    let mut open = BinaryHeap::new();
+
+    let dx_uv = rv.cx() - ru.cx();
+    let dy_uv = rv.cy() - ru.cy();
+    let is_large_graph = node_rects.len() > 24;
+    let bend_base = if is_large_graph { 165.0 } else { 110.0 };
+    let h_weight = if span_box.width() + span_box.height() > 900.0 { 1.08 } else { 1.02 };
+
+    let mut seeded = 0usize;
+    for (si_c, &(ss, sp, st)) in s_cands.iter().enumerate() {
+        let si = nearest_idx(&xs, st.0);
+        let sj = nearest_idx(&ys, st.1);
+        let sx = xs[si];
+        let sy = ys[sj];
+        if local_obs.iter().any(|ob| ob.contains_point(sx, sy) || segment_intersects_rect(sp.0, sp.1, sx, sy, *ob)) {
+            continue;
+        }
+        let (snx, sny) = ss.normal();
+        let align = dx_uv * snx + dy_uv * sny;
+        let align_pen = if align < -20.0 { 38.0 } else if align < 0.0 { 14.0 } else { 0.0 };
+        let g0 = live_loads[u][ss as usize] as f32 * 55.0
+            + align_pen
+            + if ss == pref_s { -12.0 } else { 0.0 };
+        let state = (sj * nx + si) * 3 + 2;
+        if g0 < g_score[state] {
+            g_score[state] = g0;
+            start_cand_of[state] = si_c as u8;
+            let h = min_h_to_goals(sx, sy) * h_weight;
+            open.push(HeapItem { f: g0 + h, g: g0, state });
+            seeded += 1;
+        }
+    }
+    if seeded == 0 {
+        return None;
+    }
+
+    let mut best_goal: Option<(f32, usize, usize)> = None; // (total_cost, goal_state, target_cand_idx)
+    let mut tmp_hits: Vec<usize> = Vec::with_capacity(8);
+    let mut pops = 0usize;
+    let max_pops = 26_000usize;
+    let dirs = [(1isize, 0isize, 0usize), (-1, 0, 0), (0, 1, 1), (0, -1, 1)];
+
+    while let Some(item) = open.pop() {
+        if let Some((bc, _, _)) = best_goal {
+            if item.f >= bc {
+                break;
+            }
+        }
+        pops += 1;
+        if pops > max_pops {
+            break;
+        }
+        if item.g > g_score[item.state] + 1e-4 {
+            continue;
+        }
+        let cell = item.state / 3;
+        let dir = item.state % 3;
+        let i = cell % nx;
+        let j = cell / nx;
+        let ax = xs[i];
+        let ay = ys[j];
+        let sc_idx = start_cand_of[item.state] as usize;
+        if sc_idx >= s_cands.len() {
+            continue;
+        }
+        let (s_side, _, _) = s_cands[sc_idx];
+        let (snx, sny) = s_side.normal();
+        let s_dir = usize::from(!s_side.is_horizontal());
+
+        // Evaluate landing on any target stub at `(i, j)`.
+        if let Some(t_idxs) = goal_map.get(&(i, j)) {
+            let p_state = parent[item.state];
+            let (pdx, pdy) = if p_state != u32::MAX {
+                let pc = p_state as usize / 3;
+                let ddx = ax - xs[pc % nx];
+                let ddy = ay - ys[pc / nx];
+                (
+                    if ddx.abs() < 1e-4 { 0.0 } else { ddx.signum() },
+                    if ddy.abs() < 1e-4 { 0.0 } else { ddy.signum() },
+                )
+            } else {
+                (snx, sny)
+            };
+            for &ti_c in t_idxs {
+                let (ts, _, _) = t_cands[ti_c];
+                let (tnx, tny) = ts.normal();
+                let t_dir = usize::from(!ts.is_horizontal());
+                let cur_dir = if dir == 2 { s_dir } else { dir };
+                let arr_pen = if cur_dir != t_dir { 125.0 } else { 0.0 };
+                let align_t = -(dx_uv * tnx + dy_uv * tny);
+                let align_t_pen = if align_t < -20.0 { 38.0 } else if align_t < 0.0 { 14.0 } else { 0.0 };
+                // Ensure we arrive moving inward (`-tnx, -tny`) or orthogonally, not backward out of v.
+                if pdx * (-tnx) + pdy * (-tny) < -0.5 {
+                    continue;
+                }
+                let tot = item.g
+                    + arr_pen
+                    + live_loads[v][ts as usize] as f32 * 55.0
+                    + align_t_pen
+                    + if ts == pref_t { -12.0 } else { 0.0 };
+                if best_goal.map_or(true, |(bc, _, _)| tot < bc) {
+                    best_goal = Some((tot, item.state, ti_c));
+                }
+            }
+        }
+
+        let prev_step_dir = if parent[item.state] != u32::MAX {
+            let pc = parent[item.state] as usize / 3;
+            let ddx = ax - xs[pc % nx];
+            let ddy = ay - ys[pc / nx];
+            (
+                if ddx.abs() < 1e-4 { 0.0 } else { ddx.signum() },
+                if ddy.abs() < 1e-4 { 0.0 } else { ddy.signum() },
+            )
+        } else {
+            (snx, sny)
+        };
+
+        for (di, dj, ndir) in dirs {
+            let ni_s = i as isize + di;
+            let nj_s = j as isize + dj;
+            if ni_s < 0 || nj_s < 0 || ni_s >= nx as isize || nj_s >= ny as isize {
+                continue;
+            }
+            let ni = ni_s as usize;
+            let nj = nj_s as usize;
+            // Disallow reversing straight back along the source stub.
+            if dir == 2 && (di as f32) * snx + (dj as f32) * sny < -0.5 {
+                continue;
+            }
+            // Disallow 180° step reversal.
+            if dir != 2 && (di as f32) * prev_step_dir.0 + (dj as f32) * prev_step_dir.1 < -0.5 {
+                continue;
+            }
+            let bx = xs[ni];
+            let by = ys[nj];
+            if segment_intersects_rect(ax, ay, bx, by, u_box)
+                || segment_intersects_rect(ax, ay, bx, by, v_box)
+                || local_obs.iter().any(|ob| segment_intersects_rect(ax, ay, bx, by, *ob))
+            {
+                continue;
+            }
+            let hits_hdr = group_headers
+                .iter()
+                .any(|h| h.width() > 0.0 && segment_intersects_rect(ax, ay, bx, by, *h));
+            if hard_block_headers && hits_hdr {
+                continue;
+            }
+            let seg_len = (bx - ax).abs() + (by - ay).abs();
+            let prev_dir = if dir == 2 { s_dir } else { dir };
+            let mut turn_cost = if prev_dir != ndir { bend_base } else { 0.0 };
+            // U-turn (+240) when consecutive 90° turns rotate the same way.
+            if prev_dir != ndir && is_large_graph {
+                let c_next = prev_step_dir.0 * (dj as f32) - prev_step_dir.1 * (di as f32);
+                if c_next.abs() > 0.5 {
+                    let cur_sign = if c_next > 0.0 { 1i8 } else { -1i8 };
+                    let mut p = parent[item.state];
+                    let mut child_dx = prev_step_dir.0;
+                    let mut child_dy = prev_step_dir.1;
+                    let mut steps = 0u8;
+                    while p != u32::MAX && steps < 10 {
+                        let pp = parent[p as usize];
+                        let pc = p as usize / 3;
+                        let px = xs[pc % nx];
+                        let py = ys[pc / nx];
+                        let (pdx, pdy) = if pp != u32::MAX {
+                            let ppc = pp as usize / 3;
+                            let ddx = px - xs[ppc % nx];
+                            let ddy = py - ys[ppc / nx];
+                            (
+                                if ddx.abs() < 1e-4 { 0.0 } else { ddx.signum() },
+                                if ddy.abs() < 1e-4 { 0.0 } else { ddy.signum() },
+                            )
+                        } else {
+                            (snx, sny)
+                        };
+                        let c_prev = pdx * child_dy - pdy * child_dx;
+                        if c_prev.abs() > 0.5 {
+                            if (if c_prev > 0.0 { 1i8 } else { -1i8 }) == cur_sign {
+                                turn_cost += 240.0;
+                            }
+                            break;
+                        }
+                        child_dx = pdx;
+                        child_dy = pdy;
+                        p = pp;
+                        steps += 1;
+                    }
+                }
+            }
+
+            let header_cost = if hits_hdr { if is_large_graph { 6000.0 } else { 2400.0 } } else { 0.0 };
+            let foreign_cost = if !foreign_groups.is_empty()
+                && foreign_groups.iter().any(|fg| segment_intersects_rect(ax, ay, bx, by, *fg))
+            {
+                900.0 + seg_len * 2.2
+            } else {
+                0.0
+            };
+            let shared_cost = seg_parallel_proximity_pen(ax, ay, bx, by, &local_used, is_large_graph);
+            collect_seg_crossed_edges(ax, ay, bx, by, &local_used, &mut tmp_hits);
+            let mut cross_cost = (tmp_hits.len() as f32) * cross_weight;
+            // Digon killer: walk back up to 16 parent vertices for already-crossed edges -> +3000.
+            let mut first_hit = u32::MAX;
+            for &hei in &tmp_hits {
+                if first_hit == u32::MAX {
+                    first_hit = hei as u32;
+                }
+                if let Some((pe, ppen)) = avoid_partner_extra {
+                    if hei == pe {
+                        cross_cost += ppen;
+                    }
+                }
+                let mut cur_s = item.state;
+                let mut back = 0u8;
+                while cur_s != usize::MAX && back < 16 {
+                    if crossed_ei[cur_s] == hei as u32 {
+                        cross_cost += 3000.0;
+                        break;
+                    }
+                    let ps = parent[cur_s];
+                    if ps == u32::MAX {
+                        break;
+                    }
+                    cur_s = ps as usize;
+                    back += 1;
+                }
+            }
+
+            let next_state = (nj * nx + ni) * 3 + ndir;
+            let cand_g = item.g + seg_len + turn_cost + header_cost + foreign_cost + shared_cost + cross_cost;
+            if cand_g < g_score[next_state] {
+                g_score[next_state] = cand_g;
+                parent[next_state] = item.state as u32;
+                start_cand_of[next_state] = sc_idx as u8;
+                crossed_ei[next_state] = first_hit;
+                let h = min_h_to_goals(bx, by) * h_weight;
+                open.push(HeapItem { f: cand_g + h, g: cand_g, state: next_state });
+            }
+        }
+    }
+
+    let (_, goal_state, ti_c) = best_goal?;
+    let sc_idx = start_cand_of[goal_state] as usize;
+    let (ss, sp, _) = s_cands.get(sc_idx).copied()?;
+    let (ts, tp, _) = t_cands.get(ti_c).copied()?;
+    let mut rev_pts = Vec::new();
+    let mut cur = goal_state;
+    let mut guard = 0usize;
+    while guard < 512 {
+        let cell = cur / 3;
+        rev_pts.push((xs[cell % nx], ys[cell / nx]));
+        let p = parent[cur];
+        if p == u32::MAX {
+            break;
+        }
+        cur = p as usize;
+        guard += 1;
+    }
+    rev_pts.reverse();
+    let mut raw = Vec::with_capacity(rev_pts.len() + 2);
+    raw.push(sp);
+    raw.extend(rev_pts);
+    raw.push(tp);
+    let pts = simplify_ortho(raw);
+    if pts.len() < 2 || !has_no_hairpin(&pts) {
+        return None;
+    }
+    if !ortho_path_clear(&pts, u, v, ss, ts, node_rects, node_rects) {
+        return None;
+    }
+    Some((ss, ts, sp, tp, pts))
+}
+
+/// Post-route cold optimizer eliminating digons (double-crossings), same-face trunk-order
+/// inversions, and adjacent-corner inversions (e.g. `Top <-> Right`) while strictly keeping
+/// `0` collinear overlaps and `>= 22 px` port stubs.
+#[allow(clippy::too_many_arguments)]
+fn untangle_node_ports_and_digons(
+    out: &mut [RoutedEdge],
+    edges: &[crate::ir::EdgeIR],
+    groups: &[crate::ir::GroupNode],
+    edge_sides: &mut [(Side, Side, bool)],
+    start_ports: &mut [(f32, f32)],
+    end_ports: &mut [(f32, f32)],
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    astar_tight_nodes: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    global_bounds: Rect,
+    mem_pts: &mut [Vec<(f32, f32)>],
+    mem_sides: &mut [Option<(Side, Side)>],
+    face_cap: usize,
+    rich_compound: bool,
+    allow_free_anchor_opt: bool,
+) {
+    let n = node_rects.len();
+    let m = edges.len();
+    let collin_tol = if rich_compound { 10.0 } else { 6.0 };
+    let build_foreign = |e: &crate::ir::EdgeIR| -> Vec<Rect> {
+        if !groups.is_empty() {
+            groups
+                .iter()
+                .enumerate()
+                .filter(|&(gi, grp)| {
+                    group_boxes[gi].width() > 0.0
+                        && !grp.all_leaves.contains(&e.from)
+                        && !grp.all_leaves.contains(&e.to)
+                })
+                .map(|(gi, _)| group_boxes[gi])
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let count_foreign_hits = |pts: &[(f32, f32)], e: &crate::ir::EdgeIR| -> usize {
+        if groups.is_empty() {
+            return 0;
+        }
+        let mut hits = 0usize;
+        for (gi, grp) in groups.iter().enumerate() {
+            if grp.all_leaves.contains(&e.from) || grp.all_leaves.contains(&e.to) {
+                continue;
+            }
+            let gb = group_boxes[gi];
+            if gb.width() <= 12.0 || gb.height() <= 12.0 {
+                continue;
+            }
+            let inner = gb.expand(-4.0, -4.0);
+            if pts.windows(2).any(|w| segment_intersects_rect(w[0].0, w[0].1, w[1].0, w[1].1, inner)) {
+                hits += 1;
+            }
+        }
+        hits
+    };
+    let port_pitch_ok = |node: usize, side: Side, pt: (f32, f32), skip_ei: usize, out_slice: &[RoutedEdge], sides_slice: &[(Side, Side, bool)]| -> bool {
+        let coord = if side.is_horizontal() { pt.1 } else { pt.0 };
+        for (oei, oe) in edges.iter().enumerate() {
+            if oei == skip_ei || !out_slice[oei].is_ortho {
+                continue;
+            }
+            let (oss, ots, _) = sides_slice[oei];
+            if oe.from == node && oss == side {
+                if let Some(p) = out_slice[oei].control_pts.first() {
+                    let oc = if side.is_horizontal() { p.1 } else { p.0 };
+                    if (coord - oc).abs() < 14.0 {
+                        return false;
+                    }
+                }
+            }
+            if oe.to == node && ots == side {
+                if let Some(p) = out_slice[oei].control_pts.last() {
+                    let oc = if side.is_horizontal() { p.1 } else { p.0 };
+                    if (coord - oc).abs() < 14.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    // Pass 1a: Digon breaker — re-route the higher-crossing edge of any pair crossing >= 2 times
+    // with a strong `+4500` partner-avoidance penalty using the free-anchor router.
+    for _ in 0..3 {
+        let mut digon_pairs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..m {
+            if !out[i].is_ortho || edges[i].is_residual || edges[i].from == edges[i].to {
+                continue;
+            }
+            for j in (i + 1)..m {
+                if !out[j].is_ortho || edges[j].is_residual || edges[j].from == edges[j].to {
+                    continue;
+                }
+                if count_pair_ortho_crossings(&out[i].control_pts, &out[j].control_pts) >= 2 {
+                    digon_pairs.push((i, j));
+                }
+            }
+        }
+        if digon_pairs.is_empty() {
+            break;
+        }
+        let mut fixed_any = false;
+        for (a, b) in digon_pairs.into_iter().take(16) {
+            if count_pair_ortho_crossings(&out[a].control_pts, &out[b].control_pts) < 2 {
+                continue;
+            }
+            let (cur_dig, cur_tot) = count_ortho_digons_and_crossings(out);
+            let ca = count_ortho_trial_crossings(a, &out[a].control_pts, out);
+            let cb = count_ortho_trial_crossings(b, &out[b].control_pts, out);
+            let tries = if ca >= cb { [(a, b), (b, a)] } else { [(b, a), (a, b)] };
+            for (target, partner) in tries {
+                let e = &edges[target];
+                let (cur_s, cur_t, residual) = edge_sides[target];
+                let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
+                let mut routed_opt: Vec<Option<RoutedEdge>> = Vec::with_capacity(m);
+                let mut live_loads = vec![[0usize; 4]; n];
+                for oei in 0..m {
+                    if oei == target {
+                        routed_opt.push(None);
+                    } else {
+                        record_segments(oei, &out[oei].control_pts, &mut other_segs);
+                        let (oss, ots, _) = edge_sides[oei];
+                        live_loads[edges[oei].from][oss as usize] += 1;
+                        live_loads[edges[oei].to][ots as usize] += 1;
+                        routed_opt.push(Some(out[oei].clone()));
+                    }
+                }
+                let foreign_groups = build_foreign(e);
+                if let Some((cand, _, ns, nt, nsp, ntp)) = route_orthogonal_edge_free_anchors(
+                    target,
+                    e.from,
+                    e.to,
+                    cur_s,
+                    cur_t,
+                    node_rects,
+                    padded_nodes,
+                    astar_tight_nodes,
+                    group_boxes,
+                    &foreign_groups,
+                    group_headers,
+                    global_bounds,
+                    &mut other_segs,
+                    &routed_opt,
+                    edges,
+                    edge_sides,
+                    &live_loads,
+                    face_cap,
+                    1250.0,
+                    Some((partner, 4500.0)),
+                ) {
+                    if (cand.control_pts.len() < 3 || ortho_stubs_ok(&cand.control_pts, ns, nt, 22.0))
+                        && port_pitch_ok(e.from, ns, nsp, target, out, edge_sides)
+                        && port_pitch_ok(e.to, nt, ntp, target, out, edge_sides)
+                        && ortho_path_clear(&cand.control_pts, e.from, e.to, ns, nt, node_rects, &node_rects)
+                        && !path_hits_any_rect(&cand.control_pts, group_headers)
+                        && !ortho_trial_has_immovable_collinear_overlap(target, &cand.control_pts, out, 4.5, false)
+                    {
+                        let old = std::mem::replace(&mut out[target], cand);
+                        let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                        if (ndig, ntot) < (cur_dig, cur_tot) || (ndig < cur_dig && ntot <= cur_tot + 1) {
+                            edge_sides[target] = (ns, nt, residual);
+                            start_ports[target] = nsp;
+                            end_ports[target] = ntp;
+                            mem_pts[target] = out[target].control_pts.clone();
+                            mem_sides[target] = Some((ns, nt));
+                            fixed_any = true;
+                            break;
+                        } else {
+                            out[target] = old;
+                        }
+                    }
+                }
+            }
+        }
+        if !fixed_any {
+            break;
+        }
+    }
+
+    // Pass 1b: Monotonic Free-Anchor bend/crossing/U-turn optimizer over the COMPLETE live routed graph.
+    if allow_free_anchor_opt {
+        for _ in 0..2 {
+            let mut candidates: Vec<(usize, usize, usize, usize)> = (0..m)
+                .filter_map(|ei| {
+                    if !out[ei].is_ortho || edges[ei].is_residual || edges[ei].from == edges[ei].to {
+                        return None;
+                    }
+                    let cc = count_ortho_trial_crossings(ei, &out[ei].control_pts, out);
+                    let cu = crate::cognitive::count_ortho_u_turns(&out[ei].control_pts);
+                    let cb = out[ei].control_pts.len().saturating_sub(2);
+                    let cf = count_foreign_hits(&out[ei].control_pts, &edges[ei]);
+                    if cf >= 1 || cc >= 2 || cu >= 1 || cb >= 3 {
+                        Some((cf * 3 + cc, cu, cb, ei))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            let mut any_opt = false;
+            for (_, _, _, ei) in candidates.into_iter().take(36) {
+                let e = &edges[ei];
+                let (cur_s, cur_t, residual) = edge_sides[ei];
+                let (cur_dig, _) = count_ortho_digons_and_crossings(out);
+                let cur_cross = count_ortho_trial_crossings(ei, &out[ei].control_pts, out);
+                let cur_uturns = crate::cognitive::count_ortho_u_turns(&out[ei].control_pts);
+                let cur_bends = out[ei].control_pts.len().saturating_sub(2);
+                let cur_foreign = count_foreign_hits(&out[ei].control_pts, e);
+
+                let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
+                let mut routed_opt: Vec<Option<RoutedEdge>> = Vec::with_capacity(m);
+                let mut live_loads = vec![[0usize; 4]; n];
+                for oei in 0..m {
+                    if oei == ei {
+                        routed_opt.push(None);
+                    } else {
+                        record_segments(oei, &out[oei].control_pts, &mut other_segs);
+                        let (oss, ots, _) = edge_sides[oei];
+                        live_loads[edges[oei].from][oss as usize] += 1;
+                        live_loads[edges[oei].to][ots as usize] += 1;
+                        routed_opt.push(Some(out[oei].clone()));
+                    }
+                }
+                let foreign_groups = build_foreign(e);
+                if let Some((cand, _, ns, nt, nsp, ntp)) = route_orthogonal_edge_free_anchors(
+                    ei,
+                    e.from,
+                    e.to,
+                    cur_s,
+                    cur_t,
+                    node_rects,
+                    padded_nodes,
+                    astar_tight_nodes,
+                    group_boxes,
+                    &foreign_groups,
+                    group_headers,
+                    global_bounds,
+                    &mut other_segs,
+                    &routed_opt,
+                    edges,
+                    edge_sides,
+                    &live_loads,
+                    face_cap,
+                    1250.0,
+                    None,
+                ) {
+                    if (cand.control_pts.len() >= 3 && !ortho_stubs_ok(&cand.control_pts, ns, nt, 22.0))
+                        || !port_pitch_ok(e.from, ns, nsp, ei, out, edge_sides)
+                        || !port_pitch_ok(e.to, nt, ntp, ei, out, edge_sides)
+                        || !ortho_path_clear(&cand.control_pts, e.from, e.to, ns, nt, node_rects, &node_rects)
+                        || path_hits_any_rect(&cand.control_pts, group_headers)
+                        || ortho_trial_has_immovable_collinear_overlap(ei, &cand.control_pts, out, collin_tol, rich_compound)
+                    {
+                        continue;
+                    }
+                    let new_cross = count_ortho_trial_crossings(ei, &cand.control_pts, out);
+                    let new_uturns = crate::cognitive::count_ortho_u_turns(&cand.control_pts);
+                    let new_bends = cand.control_pts.len().saturating_sub(2);
+                    let new_foreign = count_foreign_hits(&cand.control_pts, e);
+                    if new_cross > cur_cross || new_foreign > cur_foreign {
+                        continue;
+                    }
+                    let old = std::mem::replace(&mut out[ei], cand);
+                    let (ndig, _) = count_ortho_digons_and_crossings(out);
+                    let strictly_better = ndig < cur_dig
+                        || (ndig == cur_dig
+                            && (new_foreign < cur_foreign
+                                || (new_foreign == cur_foreign
+                                    && (new_cross < cur_cross
+                                        || (new_cross == cur_cross
+                                            && (new_uturns < cur_uturns
+                                                || (new_uturns == cur_uturns && new_bends < cur_bends)))))));
+                    if ndig <= cur_dig && strictly_better {
+                        edge_sides[ei] = (ns, nt, residual);
+                        start_ports[ei] = nsp;
+                        end_ports[ei] = ntp;
+                        mem_pts[ei] = out[ei].control_pts.clone();
+                        mem_sides[ei] = Some((ns, nt));
+                        any_opt = true;
+                    } else {
+                        out[ei] = old;
+                    }
+                }
+            }
+            if !any_opt {
+                break;
+            }
+        }
+    }
+
+    // Pass 2: Same-face trunk-order port re-sort so wires exiting the same face never cross right at the border.
+    for ni in 0..n {
+        let r = node_rects[ni];
+        for side_i in 0..4u8 {
+            let side = match side_i {
+                0 => Side::Right,
+                1 => Side::Left,
+                2 => Side::Bottom,
+                _ => Side::Top,
+            };
+            let mut inc: Vec<(usize, bool, f32)> = Vec::new();
+            let mut immovable_coords: Vec<f32> = Vec::new();
+            for (ei, e) in edges.iter().enumerate() {
+                if !out[ei].is_ortho || e.from == e.to {
+                    continue;
+                }
+                let (ss, ts, _) = edge_sides[ei];
+                if out[ei].control_pts.len() < 3 {
+                    if e.from == ni && ss == side {
+                        if let Some(p) = out[ei].control_pts.first() {
+                            immovable_coords.push(if side.is_horizontal() { p.1 } else { p.0 });
+                        }
+                    }
+                    if e.to == ni && ts == side {
+                        if let Some(p) = out[ei].control_pts.last() {
+                            immovable_coords.push(if side.is_horizontal() { p.1 } else { p.0 });
+                        }
+                    }
+                    continue;
+                }
+                if e.from == ni && ss == side {
+                    let far = if out[ei].control_pts.len() >= 4 { out[ei].control_pts[2] } else { out[ei].control_pts[1] };
+                    let key = if side.is_horizontal() { far.1 } else { far.0 };
+                    inc.push((ei, true, key));
+                } else if e.to == ni && ts == side {
+                    let l = out[ei].control_pts.len();
+                    let far = if l >= 4 { out[ei].control_pts[l - 3] } else { out[ei].control_pts[l - 2] };
+                    let key = if side.is_horizontal() { far.1 } else { far.0 };
+                    inc.push((ei, false, key));
+                }
+            }
+            if inc.len() < 2 {
+                continue;
+            }
+            let cur_cross: usize = inc.iter().map(|&(ei, _, _)| count_ortho_trial_crossings(ei, &out[ei].control_pts, out)).sum();
+            inc.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let cnt = inc.len();
+            let span = if cnt == 2 { 0.42 } else if cnt == 3 { 0.68 } else { 0.80 };
+            let mut backups: Vec<(usize, bool, Vec<(f32, f32)>, (f32, f32))> = Vec::with_capacity(cnt);
+            let mut all_ok = true;
+            for (rank, &(ei, is_src, _)) in inc.iter().enumerate() {
+                let frac = -span * 0.5 + span * (rank as f32 / (cnt - 1) as f32);
+                let new_pt = match side {
+                    Side::Right => (r.max_x, r.cy() + frac * r.height()),
+                    Side::Left => (r.min_x, r.cy() + frac * r.height()),
+                    Side::Bottom => (r.cx() + frac * r.width(), r.max_y),
+                    Side::Top => (r.cx() + frac * r.width(), r.min_y),
+                };
+                let new_c = if side.is_horizontal() { new_pt.1 } else { new_pt.0 };
+                if immovable_coords.iter().any(|&ic| (new_c - ic).abs() < 14.0) {
+                    all_ok = false;
+                    break;
+                }
+                let old_pts = out[ei].control_pts.clone();
+                let old_pt = if is_src { start_ports[ei] } else { end_ports[ei] };
+                let mut trial = old_pts.clone();
+                let l = trial.len();
+                if is_src {
+                    trial[0] = new_pt;
+                    if side.is_horizontal() {
+                        trial[1].1 = new_pt.1;
+                    } else {
+                        trial[1].0 = new_pt.0;
+                    }
+                } else {
+                    trial[l - 1] = new_pt;
+                    if side.is_horizontal() {
+                        trial[l - 2].1 = new_pt.1;
+                    } else {
+                        trial[l - 2].0 = new_pt.0;
+                    }
+                }
+                let trial = simplify_ortho(trial);
+                let e = &edges[ei];
+                let (ss, ts, _) = edge_sides[ei];
+                if !has_no_hairpin(&trial)
+                    || (trial.len() >= 3 && !ortho_stubs_ok(&trial, ss, ts, 22.0))
+                    || !ortho_path_clear(&trial, e.from, e.to, ss, ts, node_rects, padded_nodes)
+                    || path_hits_any_rect(&trial, group_headers)
+                    || ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, collin_tol, false)
+                {
+                    all_ok = false;
+                    break;
+                }
+                backups.push((ei, is_src, old_pts, old_pt));
+                out[ei] = finalize_ortho(ei, ss, ts, trial);
+                if is_src {
+                    start_ports[ei] = new_pt;
+                } else {
+                    end_ports[ei] = new_pt;
+                }
+            }
+            if all_ok {
+                let new_cross: usize = inc.iter().map(|&(ei, _, _)| count_ortho_trial_crossings(ei, &out[ei].control_pts, out)).sum();
+                if new_cross < cur_cross {
+                    for &(ei, _, _) in &inc {
+                        mem_pts[ei] = out[ei].control_pts.clone();
+                    }
+                    continue;
+                }
+            }
+            // Restore if rejected.
+            for (ei, is_src, old_pts, old_pt) in backups {
+                let (ss, ts, _) = edge_sides[ei];
+                out[ei] = finalize_ortho(ei, ss, ts, old_pts);
+                if is_src {
+                    start_ports[ei] = old_pt;
+                } else {
+                    end_ports[ei] = old_pt;
+                }
+            }
+        }
+    }
+
+    // Pass 2b: Foreign-group same-face port swap — when edge `ei` still pierces a foreign group,
+    // try swapping its anchor coordinate on either endpoint face with a sibling edge `ej` on the
+    // same `(node, side)` and re-routing `ei` around the foreign group without adding crossings.
+    if !groups.is_empty() {
+        for _ in 0..2 {
+            let mut swapped_any = false;
+            let offending: Vec<usize> = (0..m)
+                .filter(|&ei| {
+                    out[ei].is_ortho
+                        && !edges[ei].is_residual
+                        && edges[ei].from != edges[ei].to
+                        && count_foreign_hits(&out[ei].control_pts, &edges[ei]) > 0
+                })
+                .collect();
+            for ei in offending {
+                let cur_fi = count_foreign_hits(&out[ei].control_pts, &edges[ei]);
+                if cur_fi == 0 {
+                    continue;
+                }
+                let e_i = &edges[ei];
+                let (ei_ss, ei_ts, ei_res) = edge_sides[ei];
+                let endpoints = [(e_i.from, ei_ss, true), (e_i.to, ei_ts, false)];
+                let mut solved = false;
+                for (ni, side, ei_is_src) in endpoints {
+                    if solved {
+                        break;
+                    }
+                    let pi_old = if ei_is_src { start_ports[ei] } else { end_ports[ei] };
+                    let siblings: Vec<(usize, bool)> = (0..m)
+                        .filter_map(|ej| {
+                            if ej == ei || !out[ej].is_ortho || edges[ej].from == edges[ej].to || out[ej].control_pts.len() < 3 {
+                                return None;
+                            }
+                            let (ej_ss, ej_ts, _) = edge_sides[ej];
+                            if edges[ej].from == ni && ej_ss == side {
+                                Some((ej, true))
+                            } else if edges[ej].to == ni && ej_ts == side {
+                                Some((ej, false))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for (ej, ej_is_src) in siblings {
+                        let e_j = &edges[ej];
+                        let (ej_ss, ej_ts, _) = edge_sides[ej];
+                        let pj_old = if ej_is_src { start_ports[ej] } else { end_ports[ej] };
+                        let (cur_dig, cur_tot) = count_ortho_digons_and_crossings(out);
+                        let cur_fj = count_foreign_hits(&out[ej].control_pts, e_j);
+
+                        // Shift sibling `ej` onto `ei`'s old anchor coordinate.
+                        let old_ej_pts = out[ej].control_pts.clone();
+                        let mut trial_j = old_ej_pts.clone();
+                        let lj = trial_j.len();
+                        if ej_is_src {
+                            trial_j[0] = pi_old;
+                            if side.is_horizontal() { trial_j[1].1 = pi_old.1; } else { trial_j[1].0 = pi_old.0; }
+                        } else {
+                            trial_j[lj - 1] = pi_old;
+                            if side.is_horizontal() { trial_j[lj - 2].1 = pi_old.1; } else { trial_j[lj - 2].0 = pi_old.0; }
+                        }
+                        let trial_j = simplify_ortho(trial_j);
+                        if !has_no_hairpin(&trial_j)
+                            || (trial_j.len() >= 3 && !ortho_stubs_ok(&trial_j, ej_ss, ej_ts, 22.0))
+                            || !ortho_path_clear(&trial_j, e_j.from, e_j.to, ej_ss, ej_ts, node_rects, padded_nodes)
+                            || path_hits_any_rect(&trial_j, group_headers)
+                        {
+                            continue;
+                        }
+                        if ortho_trial_has_immovable_collinear_overlap(ej, &trial_j, out, collin_tol, false) {
+                            continue;
+                        }
+                        let old_ej = std::mem::replace(
+                            &mut out[ej],
+                            finalize_ortho(ej, ej_ss, ej_ts, trial_j.clone()),
+                        );
+
+                        // Build obstacles excluding `ei` (with `ej` already parked at `pi_old`).
+                        let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
+                        for (oei, r) in out.iter().enumerate() {
+                            if oei != ei {
+                                record_segments(oei, &r.control_pts, &mut other_segs);
+                            }
+                        }
+                        let sp_i = if ei_is_src { pj_old } else { start_ports[ei] };
+                        let tp_i = if ei_is_src { end_ports[ei] } else { pj_old };
+                        let foreign_groups = build_foreign(e_i);
+                        let (cand_i, _) = route_orthogonal_edge(
+                            ei,
+                            e_i.from,
+                            e_i.to,
+                            sp_i,
+                            tp_i,
+                            ei_ss,
+                            ei_ts,
+                            22.0,
+                            22.0,
+                            ei_res,
+                            0,
+                            node_rects,
+                            padded_nodes,
+                            padded_nodes,
+                            astar_tight_nodes,
+                            group_boxes,
+                            &foreign_groups,
+                            group_headers,
+                            group_headers,
+                            global_bounds,
+                            &mut other_segs,
+                            &[],
+                            1250.0,
+                            true,
+                        );
+                        let valid_i = (cand_i.control_pts.len() < 3 || ortho_stubs_ok(&cand_i.control_pts, ei_ss, ei_ts, 22.0))
+                            && ortho_path_clear(&cand_i.control_pts, e_i.from, e_i.to, ei_ss, ei_ts, node_rects, padded_nodes)
+                            && !path_hits_any_rect(&cand_i.control_pts, group_headers)
+                            && !ortho_trial_has_immovable_collinear_overlap(ei, &cand_i.control_pts, out, collin_tol, false);
+                        if valid_i {
+                            let new_fi = count_foreign_hits(&cand_i.control_pts, e_i);
+                            let new_fj = count_foreign_hits(&out[ej].control_pts, e_j);
+                            let old_i = std::mem::replace(&mut out[ei], cand_i);
+                            let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                            if (new_fi + new_fj, ndig, ntot) < (cur_fi + cur_fj, cur_dig, cur_tot)
+                                && ntot <= cur_tot
+                            {
+                                start_ports[ei] = sp_i;
+                                end_ports[ei] = tp_i;
+                                if ej_is_src { start_ports[ej] = pi_old; } else { end_ports[ej] = pi_old; }
+                                mem_pts[ei] = out[ei].control_pts.clone();
+                                mem_pts[ej] = out[ej].control_pts.clone();
+                                mem_sides[ei] = Some((ei_ss, ei_ts));
+                                swapped_any = true;
+                                solved = true;
+                                break;
+                            } else {
+                                out[ei] = old_i;
+                            }
+                        }
+                        out[ej] = old_ej;
+                    }
+                }
+            }
+            if !swapped_any {
+                break;
+            }
+        }
+    }
 }
 
 /// Stabilize index order with a hysteresis band around previous ordering so tied/close keys never flip.
@@ -1807,7 +3642,7 @@ fn route_orthogonal_edge(
             && ortho_path_clear(&pts, u, v, s_side, t_side, node_rects, padded_nodes)
             && !path_hits_any_rect(&pts, group_headers)
         {
-            record_segments(&pts, used_segs);
+            record_segments(ei, &pts, used_segs);
             return (finalize_ortho(ei, s_side, t_side, pts), true);
         }
     }
@@ -1878,12 +3713,12 @@ fn route_orthogonal_edge(
         let fast_bends = pts.len().saturating_sub(2);
         if !prefer_astar_on_cross || (fast_crosses == 0 && fast_bends <= 1) {
             let pts = pts.clone();
-            record_segments(&pts, used_segs);
+            record_segments(ei, &pts, used_segs);
             return (finalize_ortho(ei, s_side, t_side, pts), true);
         }
         if fast_crosses == 0 && crate::cognitive::count_ortho_u_turns(pts) == 0 && fast_bends <= 2 {
             let pts = pts.clone();
-            record_segments(&pts, used_segs);
+            record_segments(ei, &pts, used_segs);
             return (finalize_ortho(ei, s_side, t_side, pts), true);
         }
     }
@@ -1936,16 +3771,16 @@ fn route_orthogonal_edge(
                 && astar_bends <= fast_bends + bend_budget
                 && astar_len <= fast_len * 1.45 + (saved as f32) * 140.0;
             if !astar_worth_it {
-                record_segments(&fpts, used_segs);
+                record_segments(ei, &fpts, used_segs);
                 return (finalize_ortho(ei, s_side, t_side, fpts), true);
             }
         }
-        record_segments(&pts, used_segs);
+        record_segments(ei, &pts, used_segs);
         return (finalize_ortho(ei, s_side, t_side, pts), false);
     }
 
     if let Some((_, false, _, fpts)) = best_fast {
-        record_segments(&fpts, used_segs);
+        record_segments(ei, &fpts, used_segs);
         return (finalize_ortho(ei, s_side, t_side, fpts), true);
     }
 
@@ -1971,7 +3806,7 @@ fn route_orthogonal_edge(
         hard_hdr,
         cross_weight,
     ) {
-        record_segments(&pts, used_segs);
+        record_segments(ei, &pts, used_segs);
         return (finalize_ortho(ei, s_side, t_side, pts), false);
     }
 
@@ -1998,14 +3833,14 @@ fn route_orthogonal_edge(
             false,
             cross_weight,
         ) {
-            record_segments(&pts, used_segs);
+            record_segments(ei, &pts, used_segs);
             return (finalize_ortho(ei, s_side, t_side, pts), false);
         }
     }
 
     // Keep fast header-clipping candidate if it avoided all nodes
     if let Some((_, _, _, pts)) = best_fast {
-        record_segments(&pts, used_segs);
+        record_segments(ei, &pts, used_segs);
         return (finalize_ortho(ei, s_side, t_side, pts), true);
     }
 
@@ -2031,7 +3866,7 @@ fn route_orthogonal_edge(
         false,
         cross_weight,
     ) {
-        record_segments(&pts, used_segs);
+        record_segments(ei, &pts, used_segs);
         return (finalize_ortho(ei, s_side, t_side, pts), false);
     }
 
@@ -2066,7 +3901,7 @@ fn route_orthogonal_edge(
             best_perim = pts;
         }
     }
-    record_segments(&best_perim, used_segs);
+    record_segments(ei, &best_perim, used_segs);
     (finalize_ortho(ei, s_side, t_side, best_perim), false)
 }
 
@@ -2374,7 +4209,7 @@ fn astar_ortho(
                     .any(|fg| segment_intersects_rect(ax, ay, bx, by, *fg))
             {
                 if !has_prev {
-                    45.0 + seg_len * 0.55
+                    900.0 + seg_len * 2.2
                 } else {
                     18.0 + seg_len * 0.42
                 }
@@ -2698,7 +4533,7 @@ fn route_curved_edge(
             curved_cw,
         )
     }) {
-        record_segments(&ortho_pts, used_segs);
+        record_segments(ei, &ortho_pts, used_segs);
         let spline = polyline_to_smooth_cubics(&ortho_pts, u, v, node_rects, group_headers);
         return (finalize_cubic(ei, s_side, t_side, spline), multi_bias, false, Some(ortho_pts));
     }
@@ -2969,7 +4804,23 @@ fn safe_stub(
         if !hits_node && !hits_hdr {
             return cand;
         }
-        len *= 0.65;
+        if len <= 22.0 {
+            break;
+        }
+        len = (len * 0.65).max(22.0);
+    }
+    // Check `>= 22 px` against actual unpadded node_rects + group headers before ever shrinking below 22 px!
+    if desired >= 22.0 {
+        let cand = (p.0 + normal.0 * 22.0, p.1 + normal.1 * 22.0);
+        let hits_node = node_rects.iter().enumerate().any(|(k, ob)| {
+            k != own && k != partner && segment_intersects_rect(p.0, p.1, cand.0, cand.1, *ob)
+        });
+        let hits_hdr = group_headers.iter().any(|h| {
+            h.width() > 0.0 && segment_intersects_rect(p.0, p.1, cand.0, cand.1, h.expand(hdr_pad, hdr_pad))
+        });
+        if !hits_node && !hits_hdr {
+            return cand;
+        }
     }
     // Check against actual unpadded node_rects + group headers if tight
     let mut len2 = 10.0f32;
@@ -3199,6 +5050,10 @@ fn score_ortho_path(
             penalty += 95.0;
         }
         penalty += (seg_crosses_used(w[0].0, w[0].1, w[1].0, w[1].1, used_segs) as f32) * cross_weight;
+    }
+    if prev_pts.is_empty() {
+        let digon_excess = count_digon_excess_for_path(pts, used_segs);
+        penalty += (digon_excess as f32) * 3000.0;
     }
     if prev_pts.len() >= 2 {
         let dev = polyline_deviation(pts, prev_pts);
@@ -3435,10 +5290,23 @@ fn ortho_edge_cog_penalty(
     }
 
     let u_turns = crate::cognitive::count_ortho_u_turns(pts);
+    // Digon (double-crossing with same partner edge) penalty.
+    let mut digon_excess = 0usize;
+    for (oei, other) in routed.iter().enumerate() {
+        if oei == ei || !other.is_ortho || other.control_pts.len() < 2 {
+            continue;
+        }
+        let pc = count_pair_ortho_crossings(pts, &other.control_pts);
+        if pc >= 2 {
+            digon_excess += pc - 1;
+        }
+    }
+    let digon_pen = (digon_excess as f32) * 3000.0;
     if node_rects.len() <= 24 {
         let cross_w = if is_compound { 900.0 } else { 650.0 };
         len * 0.5
             + cross_cnt as f32 * cross_w
+            + digon_pen
             + bends as f32 * 90.0
             + close_18 * 8.0
             + marg_26 * 2.0
@@ -3447,7 +5315,7 @@ fn ortho_edge_cog_penalty(
             + micro_jogs as f32 * 55.0
     } else {
         crate::cognitive::route_cognitive_penalty(
-            len * 0.5,
+            len * 0.5 + digon_pen,
             cross_cnt,
             bends,
             u_turns,
@@ -3461,12 +5329,13 @@ fn ortho_edge_cog_penalty(
     }
 }
 
-fn record_segments(pts: &[(f32, f32)], used: &mut Vec<SegRecord>) {
+fn record_segments(ei: usize, pts: &[(f32, f32)], used: &mut Vec<SegRecord>) {
     for w in pts.windows(2) {
         if dist2(w[0], w[1]) < 4.0 {
             continue;
         }
         used.push(SegRecord {
+            ei,
             ax: w[0].0,
             ay: w[0].1,
             bx: w[1].0,
@@ -3550,17 +5419,22 @@ fn collapse_ortho_doglegs(
                         }
                         // Strictly preserve exact orthogonal port departure & arrival normals
                         // and keep first/last bends clear of arrowheads (>= 22 px stub when bent).
-                        let min_stub = if trial.len() >= 3 { 22.0 } else { 2.0 };
-                        let d0x = trial[1].0 - trial[0].0;
-                        let d0y = trial[1].1 - trial[0].1;
-                        if d0x * snx + d0y * sny < min_stub || (d0x * sny - d0y * snx).abs() > 0.5 {
-                            continue;
-                        }
-                        let last = trial.len() - 1;
-                        let dnx = trial[last - 1].0 - trial[last].0;
-                        let dny = trial[last - 1].1 - trial[last].1;
-                        if dnx * tnx + dny * tny < min_stub || (dnx * tny - dny * tnx).abs() > 0.5 {
-                            continue;
+                        if trial.len() >= 3 {
+                            if !ortho_stubs_ok(&trial, s_side, t_side, 22.0) {
+                                continue;
+                            }
+                        } else {
+                            let d0x = trial[1].0 - trial[0].0;
+                            let d0y = trial[1].1 - trial[0].1;
+                            if d0x * snx + d0y * sny < 2.0 || (d0x * sny - d0y * snx).abs() > 0.5 {
+                                continue;
+                            }
+                            let last = trial.len() - 1;
+                            let dnx = trial[last - 1].0 - trial[last].0;
+                            let dny = trial[last - 1].1 - trial[last].1;
+                            if dnx * tnx + dny * tny < 2.0 || (dnx * tny - dny * tnx).abs() > 0.5 {
+                                continue;
+                            }
                         }
                         let t_len: f32 = trial
                             .windows(2)
@@ -3638,9 +5512,10 @@ fn nudge_parallel_ortho_clusters(
         span_hi: f32,
     }
 
-    let tight_pad = if wide_lanes { 10.0 } else { 3.5 };
+    let tight_pad = if wide_lanes { 10.5 } else { 3.5 };
     let tight_nodes: Vec<Rect> = node_rects.iter().map(|r| r.expand(tight_pad, tight_pad)).collect();
-    let very_tight_nodes: Vec<Rect> = node_rects.iter().map(|r| r.expand(1.5, 1.5)).collect();
+    let very_tight_pad = if wide_lanes { 6.0 } else { 1.5 };
+    let very_tight_nodes: Vec<Rect> = node_rects.iter().map(|r| r.expand(very_tight_pad, very_tight_pad)).collect();
     let hdr_guard: Vec<Rect> = group_headers
         .iter()
         .map(|h| if h.width() > 0.0 { h.expand(2.0, 2.0) } else { *h })
@@ -3835,6 +5710,7 @@ fn nudge_parallel_ortho_clusters(
                     let e = &edges[seg.ei];
                     let (s_side, t_side, _) = edge_sides[seg.ei];
                     if has_no_hairpin(&trial)
+                        && (!wide_lanes || ortho_stubs_ok(&trial, s_side, t_side, 22.0))
                         && ortho_path_clear(&trial, e.from, e.to, s_side, t_side, node_rects, padded_nodes)
                         && !path_hits_any_rect(&trial, &hdr_guard)
                         && count_ortho_trial_crossings(seg.ei, &trial, routed) <= cur_cross
@@ -3953,6 +5829,7 @@ fn nudge_parallel_ortho_clusters(
                         trial[seg.si + 1].0 += dx;
                         trial[seg.si + 1].1 += dy;
                         if has_no_hairpin(&trial)
+                            && (!wide_lanes || ortho_stubs_ok(&trial, s_side, t_side, 22.0))
                             && ortho_path_clear(&trial, e.from, e.to, s_side, t_side, node_rects, obs)
                             && !path_hits_any_rect(&trial, hdrs)
                         {
@@ -4069,6 +5946,7 @@ fn nudge_parallel_ortho_clusters(
                             trial[si + 1].0 += dx;
                             trial[si + 1].1 += dy;
                             if has_no_hairpin(&trial)
+                                && ortho_stubs_ok(&trial, s_side, t_side, 22.0)
                                 && ortho_path_clear(&trial, e.from, e.to, s_side, t_side, node_rects, obs)
                                 && !path_hits_any_rect(&trial, hdrs)
                             {
@@ -4163,7 +6041,7 @@ fn nudge_parallel_ortho_clusters(
                         _ => &very_tight_nodes,
                     };
                     let hdrs = if obs_tier == 2 { group_headers } else { &hdr_guard };
-                    for stub in [18.0f32, 32.0, 44.0] {
+                    for stub in [22.0f32, 32.0, 44.0] {
                         if stub * 2.0 + 4.0 >= slen {
                             continue;
                         }
@@ -4196,6 +6074,7 @@ fn nudge_parallel_ortho_clusters(
                             }
                             let trial = simplify_ortho(trial);
                             if has_no_hairpin(&trial)
+                                && ortho_stubs_ok(&trial, s_side, t_side, 22.0)
                                 && ortho_path_clear(&trial, e.from, e.to, s_side, t_side, node_rects, obs)
                                 && !path_hits_any_rect(&trial, hdrs)
                                 && !ortho_trial_has_immovable_collinear_overlap(ei, &trial, routed, 4.5, true)

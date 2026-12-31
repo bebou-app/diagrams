@@ -45,12 +45,13 @@ fn all_19_fixtures_cognitive_load_baseline() {
 
     println!();
     println!(
-        "| Fixture | CLI | Band | Crowd | MinGap | P10Gap | <18% | Cross | Bends/e | Clear | Labels | Ports | Dens | Sprawl |"
+        "| Fixture | CLI | Band | Crowd | <18% | Cross | Digon | Bends/e | UTurn | PInv | Stub<22 | Occ | Inline% | Labels | Ports |"
     );
     println!(
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
 
+    let mut failures: Vec<String> = Vec::new();
     for name in FIXTURES {
         let src = std::fs::read_to_string(fixtures_dir.join(name))
             .unwrap_or_else(|e| panic!("failed to read fixture {name}: {e}"));
@@ -110,40 +111,58 @@ fn all_19_fixtures_cognitive_load_baseline() {
             "19_ecosystem_scale_stress.d2" => (42.0, 0.10, 1usize),
             _ => (22.0, 0.06, 0usize),
         };
-        assert!(
-            r1.collinear_overlaps <= max_collin,
-            "{name}: expected <= {max_collin} collinear overlaps, got {}",
-            r1.collinear_overlaps
-        );
-        assert!(
-            r1.cli_score <= max_cli,
-            "{name}: cli_score {:.2} exceeded CI ceiling {:.2}",
-            r1.cli_score,
-            max_cli
-        );
-        assert!(
-            r1.close_parallel_frac_18 <= max_close18,
-            "{name}: close_parallel_frac_18 {:.3} exceeded CI ceiling {:.3}",
-            r1.close_parallel_frac_18,
-            max_close18
-        );
+        if r1.collinear_overlaps > max_collin {
+            failures.push(format!(
+                "{name}: expected <= {max_collin} collinear overlaps, got {}",
+                r1.collinear_overlaps
+            ));
+        }
+        if r1.cli_score > max_cli {
+            failures.push(format!(
+                "{name}: cli_score {:.2} exceeded CI ceiling {:.2}",
+                r1.cli_score,
+                max_cli
+            ));
+        }
+        if r1.close_parallel_frac_18 > max_close18 {
+            failures.push(format!(
+                "{name}: close_parallel_frac_18 {:.3} exceeded CI ceiling {:.3}",
+                r1.close_parallel_frac_18,
+                max_close18
+            ));
+        }
+        if r1.short_stub_count > 0 {
+            failures.push(format!(
+                "{name}: expected 0 short stubs (< 21.5 px), got {} (min_stub_px={:?})",
+                r1.short_stub_count,
+                r1.min_stub_px
+            ));
+        }
 
+        let _ = fmt_opt;
         println!(
-            "| `{name}` | {:.1} | {} | {:.2} | {} | {} | {:.1}% | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            "| `{name}` | {:.1} | {} | {:.2} | {:.1}% | {} | {} | {:.2} | {} | {} | {} | {} | {:.0}% | {:.2} | {:.2} |",
             r1.cli_score,
             r1.band.as_str(),
             r1.edge_crowding,
-            fmt_opt(r1.min_parallel_gap_px),
-            fmt_opt(r1.p10_parallel_gap_px),
             r1.close_parallel_frac_18 * 100.0,
             r1.raw_crossings,
+            r1.double_crossing_pairs,
             r1.bends_per_edge,
-            r1.clearance,
+            r1.u_turn_count,
+            r1.port_order_inversions,
+            r1.short_stub_count,
+            r1.edge_box_occlusions,
+            r1.inline_label_rate * 100.0,
             r1.labels,
             r1.ports,
-            r1.density,
-            r1.sprawl,
         );
     }
     println!();
+    assert!(
+        failures.is_empty(),
+        "Cognitive load gate failures ({}):\n- {}",
+        failures.len(),
+        failures.join("\n- ")
+    );
 }

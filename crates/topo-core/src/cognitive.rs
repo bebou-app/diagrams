@@ -36,16 +36,21 @@ pub const MICRO_JOG_PX: f32 = 24.0;
 /// Shared-endpoint port neighborhood radius excluded from parallel edge crowding (px).
 pub const PORT_MASK_PX: f32 = 20.0;
 
+/// Minimum orthogonal port stub length before first/last bend (px).
+pub const STUB_MIN_PX: f32 = 21.5;
+/// Edge-of-pill to anchor distance threshold for detached leader lines (px).
+pub const DETACHED_LEADER_PX: f32 = 14.0;
+
 /// Composite Cognitive Load Index weights (sum = 100.0).
 pub const CLI_WEIGHTS: [f32; 8] = [
-    22.0, // edge_crowding
-    20.0, // crossings
-    14.0, // clearance
-    12.0, // bends
-    12.0, // labels
-    8.0,  // ports
-    7.0,  // density
-    5.0,  // sprawl
+    21.0, // edge_crowding
+    22.0, // crossings (incl. digons)
+    15.0, // clearance (incl. short stubs)
+    14.0, // bends (incl. U-turns, superlinear, box occlusions)
+    14.0, // labels (incl. detached leaders & inline rate)
+    7.0,  // ports (incl. perimeter order inversions)
+    4.0,  // density (overcrowding only; generous whitespace is never penalized)
+    3.0,  // sprawl (extreme aspect ratio / expansion only)
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -118,10 +123,21 @@ pub struct CognitiveLoadReport {
     pub edge_border_hug_frac: f32,
     pub raw_crossings: usize,
     pub collinear_overlaps: usize,
+    pub double_crossing_pairs: usize,
+    pub excess_pair_crossings: usize,
     pub weighted_crossings: f32,
     pub crossing_ratio: f32,
     pub crossings_per_edge: f32,
     pub max_crossings_on_edge: usize,
+    pub short_stub_count: usize,
+    pub min_stub_px: Option<f32>,
+    pub edge_box_occlusions: usize,
+    pub own_box_wrap_count: usize,
+    pub avoidable_micro_step_count: usize,
+    pub port_slide_bend_savings: usize,
+    pub edge_box_skim_count: usize,
+    pub min_edge_box_gap_px: Option<f32>,
+    pub foreign_group_intrusions: usize,
     pub total_bends: usize,
     pub bends_per_edge: f32,
     pub max_bends_on_edge: usize,
@@ -132,10 +148,13 @@ pub struct CognitiveLoadReport {
     pub min_port_pitch_px: Option<f32>,
     pub max_ports_on_face: usize,
     pub crowded_face_count: usize,
+    pub port_order_inversions: usize,
     pub label_count: usize,
     pub mean_owner_ambiguity: f32,
     pub ambiguous_label_count: usize,
     pub long_leader_count: usize,
+    pub detached_leader_count: usize,
+    pub inline_label_rate: f32,
     pub max_leader_len_px: f32,
     pub border_straddle_count: usize,
     pub min_pill_gap_px: Option<f32>,
@@ -637,6 +656,8 @@ pub fn analyze_cognitive_load(
     let mut edge_cross_count = vec![0usize; geoms.len()];
     let mut raw_crossings = 0usize;
     let mut collinear_overlaps = 0usize;
+    let mut double_crossing_pairs = 0usize;
+    let mut excess_pair_crossings = 0usize;
     let mut weighted_crossings = 0.0f32;
 
     for i in 0..geoms.len() {
@@ -669,6 +690,7 @@ pub fn analyze_cognitive_load(
             }
 
             let mut pair_close_ov_18 = 0.0f32;
+            let mut pair_cross_cnt = 0usize;
 
             for (si, sa) in gi.segs.iter().enumerate() {
                 for (sj, sb) in gj.segs.iter().enumerate() {
@@ -692,6 +714,7 @@ pub fn analyze_cognitive_load(
                                 .any(|&(px, py)| (ix - px).hypot(iy - py) <= 4.0);
                             if !near_shared_pt {
                                 raw_crossings += 1;
+                                pair_cross_cnt += 1;
                                 edge_cross_count[i] += 1;
                                 edge_cross_count[j] += 1;
                                 weighted_crossings += 1.0 + 1.5 * (1.0 - sin_t).powi(2);
@@ -745,6 +768,10 @@ pub fn analyze_cognitive_load(
                 }
             }
 
+            if pair_cross_cnt >= 2 {
+                double_crossing_pairs += 1;
+                excess_pair_crossings += pair_cross_cnt - 1;
+            }
             if pair_close_ov_18 >= 16.0 {
                 close_parallel_pairs += 1;
             }
@@ -846,11 +873,284 @@ pub fn analyze_cognitive_load(
         }
     }
 
+    let mut short_stub_count = 0usize;
+    let mut bent_ortho_count = 0usize;
+    let mut min_stub = f32::INFINITY;
+    for r in routed {
+        if r.is_ortho && r.control_pts.len() >= 3 {
+            bent_ortho_count += 1;
+            let p0 = r.control_pts[0];
+            let p1 = r.control_pts[1];
+            let pn1 = r.control_pts[r.control_pts.len() - 2];
+            let pn = r.control_pts[r.control_pts.len() - 1];
+            let s0 = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+            let s1 = (pn.0 - pn1.0).hypot(pn.1 - pn1.1);
+            min_stub = min_stub.min(s0).min(s1);
+            if s0 < STUB_MIN_PX {
+                short_stub_count += 1;
+            }
+            if s1 < STUB_MIN_PX {
+                short_stub_count += 1;
+            }
+        }
+    }
+    let min_stub_px = min_stub.is_finite().then_some(min_stub);
+    let short_stub_frac = if bent_ortho_count > 0 {
+        clamp01(short_stub_count as f32 / (bent_ortho_count * 2) as f32 * 2.5)
+    } else {
+        0.0
+    };
+
+    // Exact segment-to-box gap helper (orthogonal or general).
+    let seg_to_rect_min_dist = |ax: f32, ay: f32, bx: f32, by: f32, r: &Rect| -> f32 {
+        let s = Seg {
+            ax,
+            ay,
+            bx,
+            by,
+            dx: bx - ax,
+            dy: by - ay,
+            tx: 0.0,
+            ty: 0.0,
+            len: 0.0,
+            cum_start: 0.0,
+            min_x: ax.min(bx),
+            min_y: ay.min(by),
+            max_x: ax.max(bx),
+            max_y: ay.max(by),
+        };
+        if seg_intersects_rect(&s, r) {
+            return 0.0;
+        }
+        let d_a = dist_point_to_rect(ax, ay, r);
+        let d_b = dist_point_to_rect(bx, by, r);
+        let mut best = d_a.min(d_b);
+        if (ay - by).abs() < 1.0 {
+            let x0 = ax.min(bx);
+            let x1 = ax.max(bx);
+            if x1 >= r.min_x && x0 <= r.max_x {
+                let dy = (r.min_y - ay).max(0.0).max(ay - r.max_y);
+                best = best.min(dy);
+            }
+        } else if (ax - bx).abs() < 1.0 {
+            let y0 = ay.min(by);
+            let y1 = ay.max(by);
+            if y1 >= r.min_y && y0 <= r.max_y {
+                let dx = (r.min_x - ax).max(0.0).max(ax - r.max_x);
+                best = best.min(dx);
+            }
+        }
+        best
+    };
+
+    // 2b. Edge-to-box skim (< 12 px) and own-box wrap (non-port segment hugging own box or
+    //     wrapping around adjacent face when facing sides overlap clearly).
+    let mut edge_box_skim_count = 0usize;
+    let mut own_box_wrap_count = 0usize;
+    let mut min_edge_box_gap = f32::INFINITY;
+    let mut foreign_group_intrusions = 0usize;
+    let mut avoidable_micro_step_count = 0usize;
+    let mut port_slide_bend_savings = 0usize;
+
+    // Precompute face loads so `port_slide_bend_savings` only flags uncrowded faces (`<= 2`).
+    let mut pre_face_cnt: HashMap<(usize, u8), usize> = HashMap::new();
+    for (i, r) in routed.iter().enumerate() {
+        let eg = &geoms[i];
+        *pre_face_cnt.entry((eg.from, r.s_side as u8)).or_insert(0) += 1;
+        *pre_face_cnt.entry((eg.to, r.t_side as u8)).or_insert(0) += 1;
+    }
+
+    for (i, r) in routed.iter().enumerate() {
+        let eg = &geoms[i];
+        if eg.from == eg.to || eg.from >= n_count || eg.to >= n_count {
+            continue;
+        }
+        let ru = &leaf_rects[eg.from];
+        let rv = &leaf_rects[eg.to];
+        let mut edge_skims = false;
+        let mut edge_wraps = false;
+
+        if r.is_ortho && r.control_pts.len() >= 2 {
+            let pts = &r.control_pts;
+            let last_seg = pts.len() - 2;
+            for si in 0..=last_seg {
+                let a = pts[si];
+                let b = pts[si + 1];
+                let slen = (b.0 - a.0).hypot(b.1 - a.1);
+                if slen < 1.0 {
+                    continue;
+                }
+                // Check distance to every non-endpoint leaf box.
+                for (k, rw) in leaf_rects.iter().enumerate() {
+                    if k == eg.from || k == eg.to {
+                        continue;
+                    }
+                    let d = seg_to_rect_min_dist(a.0, a.1, b.0, b.1, rw);
+                    if d < min_edge_box_gap {
+                        min_edge_box_gap = d;
+                    }
+                    if d < 12.0 {
+                        edge_skims = true;
+                    }
+                }
+                // Check own-box wrap / skim on non-adjacent segments.
+                if pts.len() >= 3 {
+                    if si >= 1 {
+                        let d_u = seg_to_rect_min_dist(a.0, a.1, b.0, b.1, ru);
+                        if d_u < min_edge_box_gap {
+                            min_edge_box_gap = d_u;
+                        }
+                        if d_u < 18.0 {
+                            edge_wraps = true;
+                        }
+                        if d_u < 12.0 {
+                            edge_skims = true;
+                        }
+                    }
+                    if si + 1 <= last_seg {
+                        let d_v = seg_to_rect_min_dist(a.0, a.1, b.0, b.1, rv);
+                        if d_v < min_edge_box_gap {
+                            min_edge_box_gap = d_v;
+                        }
+                        if d_v < 18.0 {
+                            edge_wraps = true;
+                        }
+                        if d_v < 12.0 {
+                            edge_skims = true;
+                        }
+                    }
+                }
+            }
+
+            // Detect wrap around adjacent face when facing sides overlap >= 30%.
+            if !edge_wraps && pts.len() >= 3 {
+                let min_w = ru.width().min(rv.width()).max(1.0);
+                let min_h = ru.height().min(rv.height()).max(1.0);
+                let x_ov = (ru.max_x.min(rv.max_x) - ru.min_x.max(rv.min_x)).max(0.0);
+                let y_ov = (ru.max_y.min(rv.max_y) - ru.min_y.max(rv.min_y)).max(0.0);
+                let vert_face = (ru.max_y < rv.min_y - 4.0 && (r.s_side != crate::router::Side::Bottom || r.t_side != crate::router::Side::Top))
+                    || (rv.max_y < ru.min_y - 4.0 && (r.s_side != crate::router::Side::Top || r.t_side != crate::router::Side::Bottom));
+                let horiz_face = (ru.max_x < rv.min_x - 4.0 && (r.s_side != crate::router::Side::Right || r.t_side != crate::router::Side::Left))
+                    || (rv.max_x < ru.min_x - 4.0 && (r.s_side != crate::router::Side::Left || r.t_side != crate::router::Side::Right));
+                if (vert_face && x_ov >= 0.30 * min_w) || (horiz_face && y_ov >= 0.30 * min_h) {
+                    // Only flag if the facing corridor is actually clear of other boxes.
+                    let blocked = if vert_face && x_ov >= 0.30 * min_w {
+                        let mx = (ru.max_x.min(rv.max_x) + ru.min_x.max(rv.min_x)) * 0.5;
+                        let lo_y = ru.max_y.min(rv.max_y);
+                        let hi_y = ru.min_y.max(rv.min_y);
+                        leaf_rects.iter().enumerate().any(|(k, rw)| {
+                            k != eg.from && k != eg.to && seg_to_rect_min_dist(mx, lo_y, mx, hi_y, rw) < 4.0
+                        })
+                    } else {
+                        let my = (ru.max_y.min(rv.max_y) + ru.min_y.max(rv.min_y)) * 0.5;
+                        let lo_x = ru.max_x.min(rv.max_x);
+                        let hi_x = ru.min_x.max(rv.min_x);
+                        leaf_rects.iter().enumerate().any(|(k, rw)| {
+                            k != eg.from && k != eg.to && seg_to_rect_min_dist(lo_x, my, hi_x, my, rw) < 4.0
+                        })
+                    };
+                    if !blocked {
+                        edge_wraps = true;
+                    }
+                }
+            }
+
+            // Avoidable micro-step: 2-bend Z-shape with interior middle segment < 22 px.
+            if pts.len() == 4 {
+                let mid_len = (pts[2].0 - pts[1].0).hypot(pts[2].1 - pts[1].1);
+                if mid_len > 0.5 && mid_len < 22.0 {
+                    avoidable_micro_step_count += 1;
+                }
+            }
+
+            // Port-slide bend savings: uncrowded endpoint (`<= 2` ports) can slide within [16%, 84%]
+            // of its own face to align with `pts[2]` / `pts[last-2]` and drop >= 1 bend.
+            if pts.len() >= 4 {
+                let s_cnt = pre_face_cnt.get(&(eg.from, r.s_side as u8)).copied().unwrap_or(0);
+                let t_cnt = pre_face_cnt.get(&(eg.to, r.t_side as u8)).copied().unwrap_or(0);
+                let can_slide_src = s_cnt <= 2 && {
+                    let target_c = if r.s_side.is_horizontal() { pts[2].1 } else { pts[2].0 };
+                    let (lo, hi) = if r.s_side.is_horizontal() {
+                        (ru.min_y + 0.16 * ru.height(), ru.max_y - 0.16 * ru.height())
+                    } else {
+                        (ru.min_x + 0.16 * ru.width(), ru.max_x - 0.16 * ru.width())
+                    };
+                    target_c >= lo && target_c <= hi && {
+                        let sp_new = match r.s_side {
+                            crate::router::Side::Right => (ru.max_x, target_c),
+                            crate::router::Side::Left => (ru.min_x, target_c),
+                            crate::router::Side::Bottom => (target_c, ru.max_y),
+                            crate::router::Side::Top => (target_c, ru.min_y),
+                        };
+                        !leaf_rects.iter().enumerate().any(|(k, rw)| {
+                            k != eg.from && k != eg.to && seg_to_rect_min_dist(sp_new.0, sp_new.1, pts[2].0, pts[2].1, rw) < 4.0
+                        })
+                    }
+                };
+                let can_slide_dst = t_cnt <= 2 && {
+                    let idx = pts.len() - 3;
+                    let target_c = if r.t_side.is_horizontal() { pts[idx].1 } else { pts[idx].0 };
+                    let (lo, hi) = if r.t_side.is_horizontal() {
+                        (rv.min_y + 0.16 * rv.height(), rv.max_y - 0.16 * rv.height())
+                    } else {
+                        (rv.min_x + 0.16 * rv.width(), rv.max_x - 0.16 * rv.width())
+                    };
+                    target_c >= lo && target_c <= hi && {
+                        let tp_new = match r.t_side {
+                            crate::router::Side::Right => (rv.max_x, target_c),
+                            crate::router::Side::Left => (rv.min_x, target_c),
+                            crate::router::Side::Bottom => (target_c, rv.max_y),
+                            crate::router::Side::Top => (target_c, rv.min_y),
+                        };
+                        !leaf_rects.iter().enumerate().any(|(k, rw)| {
+                            k != eg.from && k != eg.to && seg_to_rect_min_dist(pts[idx].0, pts[idx].1, tp_new.0, tp_new.1, rw) < 4.0
+                        })
+                    }
+                };
+                if can_slide_src || can_slide_dst {
+                    port_slide_bend_savings += 1;
+                }
+            }
+        }
+
+        // Foreign-group interior intrusion check (group shrunk by 4 px).
+        for (gi, grp) in graph.groups.iter().enumerate() {
+            if grp.all_leaves.contains(&eg.from) || grp.all_leaves.contains(&eg.to) {
+                continue;
+            }
+            let Some(raw_gb) = layout.group_boxes.get(gi) else { continue };
+            if raw_gb.width() <= 12.0 || raw_gb.height() <= 12.0 {
+                continue;
+            }
+            let inner = raw_gb.expand(-4.0, -4.0);
+            let intrudes = eg.segs.iter().any(|s| seg_intersects_rect(s, &inner));
+            if intrudes {
+                foreign_group_intrusions += 1;
+            }
+        }
+
+        if edge_skims {
+            edge_box_skim_count += 1;
+        }
+        if edge_wraps {
+            own_box_wrap_count += 1;
+        }
+    }
+    let min_edge_box_gap_px = min_edge_box_gap.is_finite().then_some(min_edge_box_gap);
+
     let edge_node_near_frac = clamp01(total_near_node_len / total_wire_len);
     let edge_border_hug_frac = clamp01(total_border_hug_len / total_wire_len);
-    let clearance = clamp01(0.60 * edge_node_near_frac + 0.40 * edge_border_hug_frac);
+    let skim_frac = clamp01(edge_box_skim_count as f32 / e_count.max(1) as f32 * 1.4);
+    let wrap_frac = clamp01(own_box_wrap_count as f32 / e_count.max(1) as f32 * 1.6);
+    let clearance = clamp01(
+        0.34 * edge_node_near_frac
+            + 0.20 * edge_border_hug_frac
+            + 0.16 * short_stub_frac
+            + 0.16 * skim_frac
+            + 0.14 * wrap_frac,
+    );
 
-    // 3. Crossings sub-score (Purchase 2002 + Huang et al. 2008/2014 + Cowan hotspot).
+    // 3. Crossings sub-score (Purchase 2002 + Huang et al. 2008/2014 + Cowan hotspot + digons + foreign intrusions).
     let mut deg = vec![0usize; n_count];
     for e in &graph.edges {
         if e.from != e.to {
@@ -879,8 +1179,16 @@ pub fn analyze_cognitive_load(
     let ratio_pen = clamp01(crossing_ratio * 8.0);
     let hotspot_pen = clamp01(max_crossings_on_edge.saturating_sub(1) as f32 / 5.0);
     let collin_pen = clamp01(collinear_overlaps as f32 / e_count.max(1) as f32 * 4.0);
-    let crossings =
-        clamp01(0.45 * density_pen + 0.15 * ratio_pen + 0.25 * hotspot_pen + 0.15 * collin_pen);
+    let digon_boost = excess_pair_crossings as f32 * 0.12;
+    let foreign_boost = clamp01(foreign_group_intrusions as f32 / e_count.max(1) as f32) * 0.15;
+    let crossings = clamp01(
+        0.45 * density_pen
+            + 0.15 * ratio_pen
+            + 0.25 * hotspot_pen
+            + 0.15 * collin_pen
+            + digon_boost
+            + foreign_boost,
+    );
 
     // 4. Bends & continuity sub-score.
     let mut edge_bends = vec![0usize; geoms.len()];
@@ -934,6 +1242,68 @@ pub fn analyze_cognitive_load(
         detour_sum += (eg.total_len / manhattan).max(1.0);
     }
 
+    // Count obstacle boxes sitting directly on both L-corridors (or the straight corridor) of detoured edges.
+    let mut edge_box_occlusions = 0usize;
+    let seg_hits_rect_ortho = |a: (f32, f32), b: (f32, f32), r: &Rect| -> bool {
+        let s = Seg {
+            ax: a.0,
+            ay: a.1,
+            bx: b.0,
+            by: b.1,
+            dx: b.0 - a.0,
+            dy: b.1 - a.1,
+            tx: 0.0,
+            ty: 0.0,
+            len: 0.0,
+            cum_start: 0.0,
+            min_x: a.0.min(b.0),
+            min_y: a.1.min(b.1),
+            max_x: a.0.max(b.0),
+            max_y: a.1.max(b.1),
+        };
+        seg_intersects_rect(&s, r)
+    };
+    for (i, r) in routed.iter().enumerate() {
+        if !r.is_ortho || (edge_bends[i] < 3 && edge_u_turns[i] == 0) {
+            continue;
+        }
+        let eg = &geoms[i];
+        if eg.from == eg.to || eg.from >= n_count || eg.to >= n_count {
+            continue;
+        }
+        let ru = &leaf_rects[eg.from];
+        let rv = &leaf_rects[eg.to];
+        let u_pt = (ru.cx(), ru.cy());
+        let v_pt = (rv.cx(), rv.cy());
+        let c1 = (v_pt.0, u_pt.1);
+        let c2 = (u_pt.0, v_pt.1);
+        let x_ov = ru.max_x.min(rv.max_x) - ru.min_x.max(rv.min_x);
+        let y_ov = ru.max_y.min(rv.max_y) - ru.min_y.max(rv.min_y);
+        for (k, rw) in leaf_rects.iter().enumerate() {
+            if k == eg.from || k == eg.to {
+                continue;
+            }
+            let blocked = if x_ov > 4.0 {
+                let mx = (ru.max_x.min(rv.max_x) + ru.min_x.max(rv.min_x)) * 0.5;
+                let lo_y = ru.max_y.min(rv.max_y);
+                let hi_y = ru.min_y.max(rv.min_y);
+                lo_y < hi_y && seg_hits_rect_ortho((mx, lo_y), (mx, hi_y), rw)
+            } else if y_ov > 4.0 {
+                let my = (ru.max_y.min(rv.max_y) + ru.min_y.max(rv.min_y)) * 0.5;
+                let lo_x = ru.max_x.min(rv.max_x);
+                let hi_x = ru.min_x.max(rv.min_x);
+                lo_x < hi_x && seg_hits_rect_ortho((lo_x, my), (hi_x, my), rw)
+            } else {
+                let hit1 = seg_hits_rect_ortho(u_pt, c1, rw) || seg_hits_rect_ortho(c1, v_pt, rw);
+                let hit2 = seg_hits_rect_ortho(u_pt, c2, rw) || seg_hits_rect_ortho(c2, v_pt, rw);
+                hit1 && hit2
+            };
+            if blocked {
+                edge_box_occlusions += 1;
+            }
+        }
+    }
+
     let r_cnt = routed.len();
     let bends_per_edge = if r_cnt > 0 {
         total_bends as f32 / r_cnt as f32
@@ -955,16 +1325,54 @@ pub fn analyze_cognitive_load(
     let uturn_pen = clamp01(u_turn_count as f32 / (r_cnt.max(1) as f32 * 0.75));
     let detour_pen = clamp01((mean_detour_ratio - 1.08) / 0.80);
     let jog_pen = clamp01(micro_jog_count as f32 / e_count.max(1) as f32);
+    let occ_pen = clamp01(edge_box_occlusions as f32 / e_count.max(1) as f32 * 1.5);
+    let micro_step_pen = clamp01(avoidable_micro_step_count as f32 / e_count.max(1) as f32 * 2.5);
+    let slide_pen = clamp01(port_slide_bend_savings as f32 / e_count.max(1) as f32 * 1.2);
     let bends = clamp01(
-        0.25 * avg_bend_pen
-            + 0.25 * super_pen
-            + 0.20 * uturn_pen
-            + 0.15 * detour_pen
-            + 0.15 * jog_pen,
+        0.20 * avg_bend_pen
+            + 0.21 * super_pen
+            + 0.16 * uturn_pen
+            + 0.10 * detour_pen
+            + 0.11 * jog_pen
+            + 0.10 * occ_pen
+            + 0.07 * micro_step_pen
+            + 0.05 * slide_pen,
     );
 
-    // 5. Hub port crowding.
+    // 5. Hub port crowding & clockwise perimeter port-order inversions.
     let mut face_ports: HashMap<(usize, u8), Vec<f32>> = HashMap::new();
+    // Per node, collect (clockwise_perimeter_pos, clockwise_trunk_angle, is_ortho_side_pair)
+    let mut node_port_rays: Vec<Vec<(f32, f32, u8)>> = vec![Vec::new(); n_count];
+    let perim_and_angle = |ni: usize, pt: (f32, f32), trunk: (f32, f32), side: u8| -> (f32, f32) {
+        let r = leaf_rects[ni];
+        let rw = r.width().max(1.0);
+        let rh = r.height().max(1.0);
+        // Clockwise perimeter starting at top-left (min_x, min_y):
+        // Top (3): L->R [0, W)
+        // Right (0): T->B [W, W+H)
+        // Bottom (2): R->L [W+H, 2W+H)
+        // Left (1): B->T [2W+H, 2W+2H)
+        let p = match side {
+            3 => (pt.0 - r.min_x).clamp(0.0, rw),
+            0 => rw + (pt.1 - r.min_y).clamp(0.0, rh),
+            2 => rw + rh + (r.max_x - pt.0).clamp(0.0, rw),
+            _ => 2.0 * rw + rh + (r.max_y - pt.1).clamp(0.0, rh),
+        };
+        let cx = r.cx();
+        let cy = r.cy();
+        let base = (-rh * 0.5).atan2(-rw * 0.5);
+        let ang_raw = (trunk.1 - cy).atan2(trunk.0 - cx);
+        let mut cw = ang_raw - base;
+        let two_pi = std::f32::consts::TAU;
+        while cw < 0.0 {
+            cw += two_pi;
+        }
+        while cw >= two_pi {
+            cw -= two_pi;
+        }
+        (p, cw)
+    };
+
     for (i, r) in routed.iter().enumerate() {
         let eg = &geoms[i];
         let s_coord = if r.s_side.is_horizontal() {
@@ -985,6 +1393,89 @@ pub fn analyze_cognitive_load(
             .entry((eg.to, r.t_side as u8))
             .or_default()
             .push(t_coord);
+
+        if r.is_ortho && eg.from != eg.to && eg.from < n_count && eg.to < n_count {
+            let s_trunk = if r.control_pts.len() >= 3 {
+                // First exterior trunk turn vertex after exiting source
+                r.control_pts[1]
+            } else {
+                ((eg.sp.0 + eg.tp.0) * 0.5, (eg.sp.1 + eg.tp.1) * 0.5)
+            };
+            let s_trunk_far = if r.control_pts.len() >= 4 {
+                r.control_pts[2]
+            } else {
+                s_trunk
+            };
+            let t_trunk_far = if r.control_pts.len() >= 4 {
+                r.control_pts[r.control_pts.len() - 3]
+            } else if r.control_pts.len() >= 3 {
+                r.control_pts[r.control_pts.len() - 2]
+            } else {
+                ((eg.sp.0 + eg.tp.0) * 0.5, (eg.sp.1 + eg.tp.1) * 0.5)
+            };
+            let (sp_pos, s_ang) = perim_and_angle(eg.from, eg.sp, s_trunk_far, r.s_side as u8);
+            let (tp_pos, t_ang) = perim_and_angle(eg.to, eg.tp, t_trunk_far, r.t_side as u8);
+            node_port_rays[eg.from].push((sp_pos, s_ang, r.s_side as u8));
+            node_port_rays[eg.to].push((tp_pos, t_ang, r.t_side as u8));
+        }
+    }
+
+    let mut port_order_inversions = 0usize;
+    let is_adj_or_same = |sa: u8, sb: u8| -> bool {
+        if sa == sb {
+            return true;
+        }
+        matches!(
+            (sa, sb),
+            (3, 0) | (0, 3) | (0, 2) | (2, 0) | (2, 1) | (1, 2) | (1, 3) | (3, 1)
+        )
+    };
+    let max_ang = 135.0f32.to_radians();
+    for (ni, rays) in node_port_rays.iter().enumerate() {
+        if rays.len() < 2 {
+            continue;
+        }
+        let perim = 2.0 * (leaf_rects[ni].width().max(1.0) + leaf_rects[ni].height().max(1.0));
+        for a in 0..rays.len() {
+            for b in (a + 1)..rays.len() {
+                let (pa, aa, sa) = rays[a];
+                let (pb, ab, sb) = rays[b];
+                if !is_adj_or_same(sa, sb) {
+                    continue;
+                }
+                let dp = (pa - pb).abs();
+                let mut da = (aa - ab).abs();
+                if da > std::f32::consts::PI {
+                    da = std::f32::consts::TAU - da;
+                }
+                if dp < 1.0 || da < 0.035 || dp >= 0.5 * perim || da >= max_ang {
+                    continue;
+                }
+                // Check circular ordering over the shorter perimeter arc
+                let (p_first, a_first, p_second, a_second) = if pa < pb {
+                    if pb - pa <= perim * 0.5 {
+                        (pa, aa, pb, ab)
+                    } else {
+                        (pb, ab, pa, aa)
+                    }
+                } else if pa - pb <= perim * 0.5 {
+                    (pb, ab, pa, aa)
+                } else {
+                    (pa, aa, pb, ab)
+                };
+                let _ = (p_first, p_second);
+                let mut cw_delta = a_second - a_first;
+                let two_pi = std::f32::consts::TAU;
+                if cw_delta < -std::f32::consts::PI {
+                    cw_delta += two_pi;
+                } else if cw_delta > std::f32::consts::PI {
+                    cw_delta -= two_pi;
+                }
+                if cw_delta < -0.04 {
+                    port_order_inversions += 1;
+                }
+            }
+        }
     }
 
     let mut min_port_pitch = f32::INFINITY;
@@ -1013,13 +1504,15 @@ pub fn analyze_cognitive_load(
     let pitch_pen = min_port_pitch_px.map_or(0.0, |p| clamp01((18.0 - p) / 10.0));
     let fanout_pen = clamp01(max_ports_on_face.saturating_sub(3) as f32 / 5.0);
     let face_frac = clamp01(crowded_face_count as f32 / (n_count.max(1) as f32 * 0.4));
-    let ports = clamp01(0.45 * pitch_pen + 0.30 * fanout_pen + 0.25 * face_frac);
+    let inv_pen = clamp01(port_order_inversions as f32 / e_count.max(1) as f32 * 1.6);
+    let ports = clamp01(0.35 * pitch_pen + 0.23 * fanout_pen + 0.20 * face_frac + 0.22 * inv_pen);
 
     // 6. Label ambiguity & association cost.
     let label_count = labels.len();
     let mut amb_sum = 0.0f32;
     let mut ambiguous_label_count = 0usize;
     let mut long_leader_count = 0usize;
+    let mut detached_leader_count = 0usize;
     let mut max_leader_len_px = 0.0f32;
     let mut border_straddle_count = 0usize;
     let mut min_pill_gap = f32::INFINITY;
@@ -1055,6 +1548,9 @@ pub fn analyze_cognitive_load(
             }
 
             let leader_len = dist_point_to_rect(lp.anchor_x, lp.anchor_y, lr);
+            if leader_len > DETACHED_LEADER_PX {
+                detached_leader_count += 1;
+            }
             if leader_len > 28.0 {
                 long_leader_count += 1;
             }
@@ -1076,6 +1572,11 @@ pub fn analyze_cognitive_load(
     }
 
     let min_pill_gap_px = min_pill_gap.is_finite().then_some(min_pill_gap);
+    let inline_label_rate = if label_count > 0 {
+        clamp01((label_count.saturating_sub(detached_leader_count)) as f32 / label_count as f32)
+    } else {
+        1.0
+    };
     let mean_owner_ambiguity = if label_count > 0 {
         amb_sum / label_count as f32
     } else {
@@ -1086,13 +1587,20 @@ pub fn analyze_cognitive_load(
     } else {
         let l_cnt = label_count as f32;
         let amb_frac = ambiguous_label_count as f32 / l_cnt;
+        let detached_frac = detached_leader_count as f32 / l_cnt;
         let leader_pen = clamp01(
             long_leader_count as f32 / l_cnt
                 + (max_leader_len_px - 28.0).max(0.0) / 80.0 * 0.5,
         );
         let straddle_pen = clamp01(border_straddle_count as f32 / l_cnt * 2.0);
         let pill_gap_pen = min_pill_gap_px.map_or(0.0, |g| clamp01((14.0 - g) / 14.0));
-        clamp01(0.40 * amb_frac + 0.25 * leader_pen + 0.20 * straddle_pen + 0.15 * pill_gap_pen)
+        clamp01(
+            0.25 * amb_frac
+                + 0.35 * detached_frac
+                + 0.12 * leader_pen
+                + 0.16 * straddle_pen
+                + 0.12 * pill_gap_pen,
+        )
     };
 
     // 7. Local ink / visual density & 2x2 quadrant balance.
@@ -1141,28 +1649,27 @@ pub fn analyze_cognitive_load(
     let max_q = occ_q[0].max(occ_q[1]).max(occ_q[2]).max(occ_q[3]);
     let worst_quadrant_skew = if mean_q > 1e-4 { max_q / mean_q } else { 1.0 };
 
-    let dens_pen = if occupied_ratio > 0.45 {
-        clamp01((occupied_ratio - 0.45) / 0.30)
-    } else if occupied_ratio < 0.14 {
-        clamp01((0.14 - occupied_ratio) / 0.10)
+    // Only penalize overcrowding (`occupied_ratio > 0.42`) & quadrant imbalance; generous breathing room is free!
+    let dens_pen = if occupied_ratio > 0.42 {
+        clamp01((occupied_ratio - 0.42) / 0.30)
     } else {
         0.0
     };
     let skew_pen = clamp01((worst_quadrant_skew - 1.35) / 1.15);
-    let density = clamp01(0.55 * dens_pen + 0.45 * skew_pen);
+    let density = clamp01(0.60 * dens_pen + 0.40 * skew_pen);
 
-    // 8. Compactness vs sprawl.
+    // 8. Compactness vs extreme sprawl only (relaxed so cluster spacing & inline labels breathe).
     let aspect_ratio = bw / bh;
-    let ar_pen = if aspect_ratio > 1.90 {
-        clamp01((aspect_ratio - 1.90) / 1.60)
-    } else if aspect_ratio < 1.10 {
-        clamp01((1.10 - aspect_ratio) / 0.70)
+    let ar_pen = if aspect_ratio > 2.20 {
+        clamp01((aspect_ratio - 2.20) / 1.60)
+    } else if aspect_ratio < 0.90 {
+        clamp01((0.90 - aspect_ratio) / 0.60)
     } else {
         0.0
     };
     let area_expansion = canvas_area / leaf_area_sum.max(1.0);
-    let exp_pen = if area_expansion > 9.0 {
-        clamp01((area_expansion - 9.0) / 9.0)
+    let exp_pen = if area_expansion > 16.0 {
+        clamp01((area_expansion - 16.0) / 14.0)
     } else {
         0.0
     };
@@ -1258,10 +1765,21 @@ pub fn analyze_cognitive_load(
         edge_border_hug_frac,
         raw_crossings,
         collinear_overlaps,
+        double_crossing_pairs,
+        excess_pair_crossings,
         weighted_crossings,
         crossing_ratio,
         crossings_per_edge,
         max_crossings_on_edge,
+        short_stub_count,
+        min_stub_px,
+        edge_box_occlusions,
+        own_box_wrap_count,
+        avoidable_micro_step_count,
+        port_slide_bend_savings,
+        edge_box_skim_count,
+        min_edge_box_gap_px,
+        foreign_group_intrusions,
         total_bends,
         bends_per_edge,
         max_bends_on_edge,
@@ -1272,10 +1790,13 @@ pub fn analyze_cognitive_load(
         min_port_pitch_px,
         max_ports_on_face,
         crowded_face_count,
+        port_order_inversions,
         label_count,
         mean_owner_ambiguity,
         ambiguous_label_count,
         long_leader_count,
+        detached_leader_count,
+        inline_label_rate,
         max_leader_len_px,
         border_straddle_count,
         min_pill_gap_px,
@@ -1816,5 +2337,297 @@ mod tests {
             r_skew.bends,
             r_bal.bends
         );
+    }
+
+    #[test]
+    fn double_crossing_pair_is_counted_and_penalized() {
+        let g = make_graph(4, vec![(0, 1, ""), (2, 3, "")], Vec::new());
+        let l = make_layout(
+            &[
+                (0.0, 0.0, 80.0, 40.0),
+                (300.0, 0.0, 80.0, 40.0),
+                (0.0, 100.0, 80.0, 40.0),
+                (300.0, 100.0, 80.0, 40.0),
+            ],
+            Vec::new(),
+        );
+        let bounds = Rect::new(-100.0, -80.0, 400.0, 200.0);
+
+        // Edge 0 dips down across horizontal Edge 1 and back up -> 2 crossings (1 digon pair).
+        let digon = vec![
+            make_routed(
+                0,
+                Side::Right,
+                Side::Left,
+                true,
+                vec![
+                    (40.0, 0.0),
+                    (100.0, 0.0),
+                    (100.0, 140.0),
+                    (200.0, 140.0),
+                    (200.0, 0.0),
+                    (260.0, 0.0),
+                ],
+            ),
+            make_routed(
+                1,
+                Side::Right,
+                Side::Left,
+                true,
+                vec![(40.0, 100.0), (260.0, 100.0)],
+            ),
+        ];
+        // Edge 0 stays above -> 0 crossings.
+        let clean = vec![
+            make_routed(0, Side::Right, Side::Left, true, vec![(40.0, 0.0), (260.0, 0.0)]),
+            make_routed(1, Side::Right, Side::Left, true, vec![(40.0, 100.0), (260.0, 100.0)]),
+        ];
+
+        let r_dig = analyze_cognitive_load(&g, &l, &digon, &[], &bounds);
+        let r_cln = analyze_cognitive_load(&g, &l, &clean, &[], &bounds);
+        assert_eq!(r_dig.double_crossing_pairs, 1);
+        assert_eq!(r_dig.excess_pair_crossings, 1);
+        assert_eq!(r_cln.double_crossing_pairs, 0);
+        assert_eq!(r_cln.excess_pair_crossings, 0);
+        assert!(r_dig.crossings > r_cln.crossings);
+    }
+
+    #[test]
+    fn port_order_inversion_detected_across_face_and_corner() {
+        let g = make_graph(3, vec![(0, 1, ""), (0, 2, "")], Vec::new());
+        let l = make_layout(
+            &[
+                (0.0, 200.0, 120.0, 60.0),
+                (-80.0, 0.0, 80.0, 40.0),
+                (160.0, 160.0, 80.0, 40.0),
+            ],
+            Vec::new(),
+        );
+        let bounds = Rect::new(-160.0, -60.0, 260.0, 280.0);
+
+        // Inverted: edge to left-above target attaches on RIGHT side of Top; edge to right target attaches on LEFT side of Top.
+        let inverted = vec![
+            make_routed(
+                0,
+                Side::Top,
+                Side::Bottom,
+                true,
+                vec![(30.0, 170.0), (30.0, 110.0), (-80.0, 110.0), (-80.0, 20.0)],
+            ),
+            make_routed(
+                1,
+                Side::Top,
+                Side::Left,
+                true,
+                vec![(-30.0, 170.0), (-30.0, 140.0), (120.0, 140.0), (120.0, 160.0)],
+            ),
+        ];
+        // Clean: left target uses left port, right target uses right port.
+        let clean = vec![
+            make_routed(
+                0,
+                Side::Top,
+                Side::Bottom,
+                true,
+                vec![(-30.0, 170.0), (-30.0, 110.0), (-80.0, 110.0), (-80.0, 20.0)],
+            ),
+            make_routed(
+                1,
+                Side::Top,
+                Side::Left,
+                true,
+                vec![(30.0, 170.0), (30.0, 160.0), (120.0, 160.0)],
+            ),
+        ];
+
+        let r_inv = analyze_cognitive_load(&g, &l, &inverted, &[], &bounds);
+        let r_cln = analyze_cognitive_load(&g, &l, &clean, &[], &bounds);
+        assert!(r_inv.port_order_inversions >= 1, "expected inversion >= 1, got {}", r_inv.port_order_inversions);
+        assert_eq!(r_cln.port_order_inversions, 0);
+        assert!(r_inv.ports > r_cln.ports);
+    }
+
+    #[test]
+    fn short_stub_under_22px_is_flagged() {
+        let g = make_graph(2, vec![(0, 1, "")], Vec::new());
+        let l = make_layout(&[(0.0, 0.0, 80.0, 40.0), (240.0, 80.0, 80.0, 40.0)], Vec::new());
+        let bounds = Rect::new(-80.0, -60.0, 320.0, 160.0);
+
+        let squished = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 0.0), (48.0, 0.0), (48.0, 80.0), (200.0, 80.0)],
+        )];
+        let healthy = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 0.0), (120.0, 0.0), (120.0, 80.0), (200.0, 80.0)],
+        )];
+
+        let r_sq = analyze_cognitive_load(&g, &l, &squished, &[], &bounds);
+        let r_ok = analyze_cognitive_load(&g, &l, &healthy, &[], &bounds);
+        assert_eq!(r_sq.short_stub_count, 1);
+        assert!(r_sq.min_stub_px.unwrap() < 10.0);
+        assert_eq!(r_ok.short_stub_count, 0);
+        assert!(r_ok.min_stub_px.unwrap() >= 22.0);
+        assert!(r_sq.clearance > r_ok.clearance);
+    }
+
+    #[test]
+    fn edge_box_occlusion_and_detached_leader_metrics_fire_accurately() {
+        // Node 2 sits directly between Node 0 and Node 1; edge 0->1 detours around with 4 bends.
+        let g = make_graph(3, vec![(0, 1, "flow")], Vec::new());
+        let l = make_layout(
+            &[
+                (0.0, 0.0, 80.0, 40.0),
+                (0.0, 260.0, 80.0, 40.0),
+                (0.0, 130.0, 100.0, 50.0),
+            ],
+            Vec::new(),
+        );
+        let bounds = Rect::new(-160.0, -60.0, 180.0, 320.0);
+        let routed = vec![make_routed(
+            0,
+            Side::Bottom,
+            Side::Top,
+            true,
+            vec![
+                (0.0, 20.0),
+                (0.0, 50.0),
+                (-90.0, 50.0),
+                (-90.0, 210.0),
+                (0.0, 210.0),
+                (0.0, 240.0),
+            ],
+        )];
+        let inline_lbl = vec![LabelPlacement {
+            edge_idx: 0,
+            x: -90.0,
+            y: 130.0,
+            w: 44.0,
+            h: 20.0,
+            anchor_x: -90.0,
+            anchor_y: 130.0,
+        }];
+        let detached_lbl = vec![LabelPlacement {
+            edge_idx: 0,
+            x: -140.0,
+            y: 130.0,
+            w: 44.0,
+            h: 20.0,
+            anchor_x: -90.0,
+            anchor_y: 130.0,
+        }];
+
+        let r_in = analyze_cognitive_load(&g, &l, &routed, &inline_lbl, &bounds);
+        let r_det = analyze_cognitive_load(&g, &l, &routed, &detached_lbl, &bounds);
+        assert_eq!(r_in.edge_box_occlusions, 1);
+        assert_eq!(r_in.detached_leader_count, 0);
+        assert!((r_in.inline_label_rate - 1.0).abs() < 1e-4);
+        assert_eq!(r_det.detached_leader_count, 1);
+        assert!(r_det.inline_label_rate < 0.01);
+        assert!(r_det.labels > r_in.labels);
+    }
+
+    #[test]
+    fn own_box_wrap_and_avoidable_micro_step_metrics_fire() {
+        let g = make_graph(2, vec![(0, 1, "")], Vec::new());
+        let l = make_layout(&[(0.0, 0.0, 80.0, 40.0), (0.0, 140.0, 80.0, 40.0)], Vec::new());
+        let bounds = Rect::new(-120.0, -60.0, 120.0, 200.0);
+
+        // Exits Left face, wraps back underneath own box, arrives Top -> 1 own-box wrap.
+        let wrapped = vec![make_routed(
+            0,
+            Side::Left,
+            Side::Top,
+            true,
+            vec![(-40.0, 0.0), (-64.0, 0.0), (-64.0, 60.0), (0.0, 60.0), (0.0, 120.0)],
+        )];
+        let direct = vec![make_routed(
+            0,
+            Side::Bottom,
+            Side::Top,
+            true,
+            vec![(0.0, 20.0), (0.0, 120.0)],
+        )];
+        assert_eq!(analyze_cognitive_load(&g, &l, &wrapped, &[], &bounds).own_box_wrap_count, 1);
+        assert_eq!(analyze_cognitive_load(&g, &l, &direct, &[], &bounds).own_box_wrap_count, 0);
+
+        // Facing horizontal boxes offset by 5 px vertically -> avoidable micro-step.
+        let lh = make_layout(&[(0.0, 0.0, 80.0, 40.0), (260.0, 5.0, 80.0, 40.0)], Vec::new());
+        let stepped = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 0.0), (150.0, 0.0), (150.0, 5.0), (220.0, 5.0)],
+        )];
+        let straight = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 2.5), (220.0, 2.5)],
+        )];
+        assert_eq!(analyze_cognitive_load(&g, &lh, &stepped, &[], &bounds).avoidable_micro_step_count, 1);
+        assert_eq!(analyze_cognitive_load(&g, &lh, &straight, &[], &bounds).avoidable_micro_step_count, 0);
+    }
+
+    #[test]
+    fn port_slide_edge_box_skim_and_foreign_group_metrics_fire() {
+        // Offset vertical boxes with 2-bend Z-step that could slide to 1-bend L-shape.
+        let g = make_graph(2, vec![(0, 1, "")], Vec::new());
+        let l = make_layout(&[(0.0, 0.0, 100.0, 40.0), (25.0, 140.0, 100.0, 40.0)], Vec::new());
+        let bounds = Rect::new(-100.0, -60.0, 240.0, 220.0);
+        let z_step = vec![make_routed(
+            0,
+            Side::Bottom,
+            Side::Top,
+            true,
+            vec![(0.0, 20.0), (0.0, 70.0), (25.0, 70.0), (25.0, 120.0)],
+        )];
+        let r_z = analyze_cognitive_load(&g, &l, &z_step, &[], &bounds);
+        assert!(r_z.port_slide_bend_savings >= 1, "expected port slide savings >= 1, got {}", r_z.port_slide_bend_savings);
+
+        // Edge skimming a third box at d = 4 px (< 12 px) AND piercing a foreign group containing it.
+        let mut g3 = make_graph(3, vec![(0, 1, "")], Vec::new());
+        g3.groups.push(crate::ir::GroupNode {
+            id: "foreign".into(),
+            label: "Foreign".into(),
+            parent: None,
+            shape: crate::ir::NodeShape::Rectangle,
+            stereotype: String::new(),
+            class: String::new(),
+            stroke: String::new(),
+            dashed: false,
+            depth: 0,
+            child_leaves: vec![2],
+            child_groups: Vec::new(),
+            all_leaves: vec![2],
+            all_groups: vec![0],
+        });
+        let l3 = make_layout(
+            &[
+                (0.0, 0.0, 80.0, 40.0),
+                (300.0, 0.0, 80.0, 40.0),
+                (150.0, 24.0, 80.0, 40.0),
+            ],
+            vec![Rect::new(90.0, -20.0, 210.0, 70.0)],
+        );
+        let skim = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 0.0), (260.0, 0.0)],
+        )];
+        let r_sk = analyze_cognitive_load(&g3, &l3, &skim, &[], &bounds);
+        assert_eq!(r_sk.edge_box_skim_count, 1);
+        assert!((r_sk.min_edge_box_gap_px.unwrap() - 4.0).abs() < 0.5);
+        assert_eq!(r_sk.foreign_group_intrusions, 1);
     }
 }

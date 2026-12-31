@@ -473,8 +473,11 @@ impl DiagramEngine {
                 .count()
         });
 
-        // Measure exact node & label sizes via FontRegistry BEFORE force layout so spacing is exact.
+        // Measure exact node & label sizes via FontRegistry BEFORE force layout so spacing & gutters are exact.
         self.layout = LayoutState::from_graph(&self.graph, &self.cfg, prev_map.as_ref());
+        let (lw, lh) = measure_label_sizes(&self.graph, &mut self.fonts, cfg.sketch);
+        self.custom_label_sizes = lw.into_iter().zip(lh).collect();
+        self.layout.set_label_sizes(&self.custom_label_sizes);
         let (nw, nh) = measure_node_sizes_with_opts(
             &self.graph,
             &mut self.fonts,
@@ -483,8 +486,6 @@ impl DiagramEngine {
             self.render_opts.minimal_cards,
         );
         self.layout.set_node_sizes(&self.graph, &nw, &nh);
-        let (lw, lh) = measure_label_sizes(&self.graph, &mut self.fonts, cfg.sketch);
-        self.custom_label_sizes = lw.into_iter().zip(lh).collect();
 
         self.routing_mem.clear();
         self.labels.clear();

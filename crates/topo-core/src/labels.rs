@@ -184,7 +184,7 @@ pub fn solve_labels(
 
         let area_w = if prev_lp.is_some() { 0.25 } else { 60.0 };
         let border_pen = if prev_lp.is_some() { 18.0 } else { 4800.0 };
-        let cross_pen = if prev_lp.is_some() { 16.0 } else { 1400.0 };
+        let cross_pen = if prev_lp.is_some() { 16.0 } else { 2800.0 };
         let pill_pad_x = if prev_lp.is_none() { 8.5 } else { 7.0 };
         let pill_pad_y = if prev_lp.is_none() { 6.5 } else { 5.5 };
         let sp_pt = edge.samples.first().copied().unwrap_or((0.0, 0.0));
@@ -230,12 +230,15 @@ pub fn solve_labels(
                         penalty_sum += 14_000.0;
                     }
                 }
-                // Strongly discourage detached pills with long leader lines (> 28 / > 48 px).
+                // Strongly discourage detached pills with dotted leader lines (> 14 px edge-to-anchor).
                 let ldx = (rect.min_x - anchor.0).max(0.0).max(anchor.0 - rect.max_x);
                 let ldy = (rect.min_y - anchor.1).max(0.0).max(anchor.1 - rect.max_y);
                 let leader_len = (ldx * ldx + ldy * ldy).sqrt();
-                if leader_len > 28.0 {
-                    penalty_sum += (leader_len - 28.0) * 14.0;
+                if leader_len > 14.0 {
+                    penalty_sum += 2200.0 + (leader_len - 14.0) * 35.0;
+                    if leader_len > 28.0 {
+                        penalty_sum += (leader_len - 28.0) * 18.0;
+                    }
                     if leader_len > 48.0 {
                         penalty_sum += 1200.0;
                     }
@@ -370,6 +373,63 @@ pub fn solve_labels(
                     });
                     if ti == 0 && oi == 0 && penalty_sum == 0.0 && corner_pen == 0.0 && near_prev {
                         break 'outer;
+                    }
+                }
+            }
+        }
+
+        // On cold orthogonal layouts, first scan every straight segment long enough to hold the pill
+        // inline (`off = 0.0`, `[0.50, 0.35, 0.65]`) so labels snap directly onto their owning wire
+        // before considering detached offsets/leaders.
+        if prev_lp.is_none() && edge.is_ortho && edge.control_pts.len() >= 2 {
+            let mut fit_segs: Vec<(f32, (f32, f32), (f32, f32))> = edge
+                .control_pts
+                .windows(2)
+                .filter_map(|w| {
+                    let dx = w[1].0 - w[0].0;
+                    let dy = w[1].1 - w[0].1;
+                    let len = dx.hypot(dy);
+                    let horiz = dy.abs() < 1.5;
+                    let req = if horiz { lw + 12.0 } else { lh + 12.0 };
+                    if len >= req {
+                        Some((len, w[0], w[1]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if fan_in {
+                fit_segs.sort_by(|a, b| {
+                    let da = ((a.1.0 + a.2.0) * 0.5 - sp_pt.0).hypot((a.1.1 + a.2.1) * 0.5 - sp_pt.1);
+                    let db = ((b.1.0 + b.2.0) * 0.5 - sp_pt.0).hypot((b.1.1 + b.2.1) * 0.5 - sp_pt.1);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            } else {
+                fit_segs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            for (seg_len, a, b) in fit_segs {
+                let fracs: &[f32] = if seg_len >= 120.0 {
+                    &[0.50f32, 0.35, 0.65, 0.22, 0.78, 0.14, 0.86]
+                } else {
+                    &[0.50f32, 0.35, 0.65]
+                };
+                for &frac in fracs {
+                    let pt = (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac);
+                    let seg_corner_pen = if near_ortho_corner(pt, &edge.control_pts) {
+                        18.0
+                    } else {
+                        0.0
+                    };
+                    let base_cost = (frac - 0.5).abs() * 12.0 + seg_corner_pen - 22.0;
+                    let (score, _) = if culled_ready {
+                        eval_candidate(pt.0, pt.1, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
+                    } else {
+                        eval_candidate(pt.0, pt.1, pt, base_cost, best_score, &node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
+                    };
+                    if score < best_score {
+                        best_score = score;
+                        best_pos = pt;
+                        best_anchor = pt;
                     }
                 }
             }

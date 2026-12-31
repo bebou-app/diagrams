@@ -4,6 +4,26 @@ All notable changes to Diagrams (`diagrams.bebou.app`) are documented in this fi
 
 ## [Unreleased]
 
+### Added
+- Six new quantitative cognitive & geometric metrics (`crates/topo-core/src/cognitive.rs`): `double_crossing_pairs` & `excess_pair_crossings` (topological digons), `port_order_inversions` (clockwise perimeter vs. exterior trunk order across same and adjacent faces), `short_stub_count` & `min_stub_px` (arrowhead clearance invariant `< 21.5 px`), `edge_box_occlusions` (obstacle boxes blocking direct/L sight corridors of detoured edges), and `detached_leader_count` & `inline_label_rate` (inline-pill ratio vs. dotted leaders `> 14 px`). Added 4 deterministic synthetic unit tests (`double_crossing_pair_is_counted_and_penalized`, `port_order_inversion_detected_across_face_and_corner`, `short_stub_under_22px_is_flagged`, `edge_box_occlusion_and_detached_leader_metrics_fire_accurately`).
+- Five adversarial visual-review metrics (`crates/topo-core/src/cognitive.rs`) + 2 unit tests (`own_box_wrap_and_avoidable_micro_step_metrics_fire`, `port_slide_edge_box_skim_and_foreign_group_metrics_fire`): `own_box_wrap_count`, `avoidable_micro_step_count`, `port_slide_bend_savings`, `edge_box_skim_count` / `min_edge_box_gap_px`, and `foreign_group_intrusions`.
+- Anonymized synthetic regression suite (`crates/topo-core/tests/adversarial_geometry.rs`, 6 tests) locking stacked-card vertical exits, micro-step elimination, single-bend port-slide L-shapes, muted stacked pairs, dense multi-group hub spacing/clearance/inline labels, and foreign-group avoidance via port ordering.
+- Monotonic Free-Anchor Multi-Source / Multi-Sink A\* orthogonal routing & digon breaker (`crates/topo-core/src/router.rs`): `route_orthogonal_edge_free_anchors`, `astar_ortho_free_anchors` (with outer `global_bounds ± 26 px` highway rails and `+3000` digon penalty), `untangle_node_ports_and_digons` (Pass 1a digon breaker with `+4500` partner avoidance, Pass 1b monotonic `(digons, foreign_intrusions, crossings, u_turns, bends)` optimizer on `rich_compound` / `balance_hubs` / `FlowAxis::None`, Pass 2 trunk-order port re-sort preserving straight-edge ports, Pass 2b foreign-group same-face port swap), and `upgrade_direct_facing_and_slide_ports` (Sub-passes A/B/B2 with `FlowAxis::TopToBottom` guard).
+- Label-aware compound gutters & obstacle-box relocation (`crates/topo-core/src/layout.rs`, `engine.rs`): measures label dimensions before layout packing (`set_label_sizes`, `base_zone_gap`), sizes intra-group gutters from actual label dimensions (`gx: 110..156`, `gy: 84..108`), floors spring ideal length on `nested_compound`, raises `resolve_leaf_overlaps` spacing on nested (`64×56`, hub `+24×18`) and dense multi-group (`84×56`, hub `+24×18`) compounds, strengthens Gestalt inter-cluster separation (`seam_gap: 138..212`), integrates `count_sight_occlusions` into mirror/swap optimization, and adds a post-swap Blocker Escape pass shifting low-degree occluding leaves (`deg <= 3`) to clear peripheral slots.
+
+### Changed
+- Hard `>= 22 px` port-stub integrity (`router.rs`, `layout.rs`, `tests/cognitive_load.rs`): enforced `ortho_stubs_ok(..., 22.0)` across `nudge_parallel_ortho_clusters` (Pass 0 fan, Pass 1 separation, breaker, and PCB stub-jog escape), `collapse_ortho_doglegs`, `3b` re-siding (skipping `FlowAxis::TopToBottom`), and Free-Anchor passes; enabled `foreign_groups` penalties across all multi-group graphs; updated `safe_stub` to check `22 px` against unpadded `node_rects` before shrinking; raised `Deployment` group `pad_top` to `54 px` and tightened non-nested header hitbox bottom to `min_y + 21.5`; locked `short_stub_count == 0` in `cognitive_load.rs`.
+- Inline-first label placement (`labels.rs`): scans every fitting straight orthogonal segment inline (`off = 0.0`, `-22.0` bonus, expanded fractions `[0.50, 0.35, 0.65, 0.22, 0.78, 0.14, 0.86]` for segments `>= 120 px`), raises cold non-owner wire halo penalty (`1400 → 2800`), and strongly penalizes detached dotted leaders (`> 14 px` → `+2200 + 35 · (len - 14)`).
+- Stopped penalizing generous whitespace (`cognitive.rs`): removed the `occupied_ratio < 0.14` penalty, relaxed `aspect_ratio` band to `[0.90, 2.20]` and `area_expansion` threshold to `16.0`, and rebalanced `CLI_WEIGHTS` to `[21, 22, 15, 14, 14, 7, 4, 3]`.
+
+### Benchmarks
+- Public fixture deltas (`v0.4.0 → v0.5.0-dev`, **18 / 19** fixtures in `Airy` band, **`0` short stubs `< 21.5 px`**, **`0` collinear overlaps**, **`0` digons on 18 / 19** fixtures):
+  - `10_high_classes_24.d2`: `CLI 17.1 → 16.5 (Airy)`, `PInv 13 → 3`, `inline 100%`, `stub < 22 = 0`.
+  - `19_ecosystem_scale_stress.d2`: `CLI 32.7 → 24.8 (Clean)`, `pre_render crossings 43 → 33`, `bends 146 → 111`, `inline 93%`, `stub < 22 = 0`.
+  - `13_large_mesh_60.d2`: `CLI 7.5 → 5.0 (Airy)`, `bends 134 → 40`, `stub < 22 = 0`.
+  - `04_transformer_ml.d2`: `CLI 7.3 (Airy)`, `bends 48 → 13`, `0` crossings, `stub < 22 = 0`.
+  - `01_multi_cloud.d2`: `CLI 7.5 → 1.8 (Airy)`, `0` crossings, `0` digons, `0` inversions, `inline 100%`.
+
 ## [0.4.0]
 
 ### Added

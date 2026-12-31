@@ -1,0 +1,364 @@
+//! Synthetic anonymized regression suite replicating concrete geometric & layout
+//! defects reported during visual review (zero private diagram names or data).
+
+use std::path::Path;
+
+use topo_core::engine::{DiagramEngine, LoadOptions};
+use topo_core::fonts::FontRegistry;
+use topo_core::router::Side;
+
+fn load_fonts() -> FontRegistry {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    FontRegistry::from_font_dir(dir).expect("load bundled woff2 fonts")
+}
+
+fn load_engine(src: &str) -> DiagramEngine {
+    let mut eng = DiagramEngine::with_fonts(load_fonts());
+    eng.load_source(src, LoadOptions::default());
+    eng
+}
+
+/// Comment #0: Stacked cards inside a group should connect directly Bottom -> Top
+/// without wrapping out the left face and back around the source card.
+#[test]
+fn stacked_cards_connect_bottom_to_top_without_left_u_wrap() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos group_a.left_card: -220,0
+# @bebou pos group_a.top_card: 0,0
+# @bebou pos group_a.bot_card: 20,140
+
+group_a: Design Group {
+  left_card: Mapper
+  top_card: Variant Studio
+  bot_card: Visual Critic
+}
+
+group_a.left_card -> group_a.top_card: screens
+group_a.top_card -> group_a.bot_card: blind jury
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (_, _, routed, _) = eng.inspect();
+    let e1 = &routed[1];
+
+    assert_eq!(
+        report.own_box_wrap_count, 0,
+        "expected 0 own-box wraps, got {} (e1 side={:?}->{:?} pts={:?})",
+        report.own_box_wrap_count, e1.s_side, e1.t_side, e1.control_pts
+    );
+    assert_eq!(e1.s_side, Side::Bottom, "expected Bottom exit, got {:?}", e1.s_side);
+    assert_eq!(e1.t_side, Side::Top, "expected Top arrival, got {:?}", e1.t_side);
+    assert!(
+        e1.control_pts.len().saturating_sub(2) <= 1,
+        "expected <= 1 bend between stacked cards, got pts={:?}",
+        e1.control_pts
+    );
+}
+
+/// Comment #1: Facing cards offset by only 5 px vertically should align ports
+/// into a crisp 0-bend straight arrow instead of a tiny 5 px micro-step.
+#[test]
+fn nearly_aligned_facing_cards_produce_straight_arrow_without_micro_step() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos left_box: 0,0
+# @bebou pos right_box: 300,5
+
+left_box: Hub Router
+right_box: Target Cluster
+
+left_box -> right_box
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (_, _, routed, _) = eng.inspect();
+    let e = &routed[0];
+
+    assert_eq!(
+        report.avoidable_micro_step_count, 0,
+        "expected 0 avoidable micro-steps, got {} (pts={:?})",
+        report.avoidable_micro_step_count, e.control_pts
+    );
+    assert_eq!(
+        e.control_pts.len().saturating_sub(2),
+        0,
+        "expected 0-bend straight arrow, got pts={:?}",
+        e.control_pts
+    );
+    assert_eq!(report.micro_jog_count, 0);
+}
+
+/// Comment #2: Vertically offset cards (upper slightly right of lower) should slide
+/// the departure port left along the bottom face to emit a single-bend L-shape.
+#[test]
+fn offset_vertical_cards_slide_port_to_single_bend_l_shape() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos grp.trainer: 0,0
+# @bebou pos grp.worker: 150,150
+
+grp: Compute {
+  trainer: Training Job
+  worker: Cloud Worker
+}
+
+grp.trainer -> grp.worker: gpu
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (_, _, routed, _) = eng.inspect();
+    let e = &routed[0];
+    let bends = e.control_pts.len().saturating_sub(2);
+
+    assert!(
+        bends <= 1,
+        "expected <= 1 bend L-shape by sliding port, got {bends} bends (pts={:?})",
+        e.control_pts
+    );
+    assert_eq!(report.u_turn_count, 0);
+    assert_eq!(
+        report.port_slide_bend_savings, 0,
+        "expected 0 remaining port-slide bend savings, got {}",
+        report.port_slide_bend_savings
+    );
+}
+
+/// Comment #3: Vertically stacked muted pair should connect straight Bottom -> Top
+/// with 0 bends rather than looping out the left side.
+#[test]
+fn muted_stacked_pair_uses_direct_vertical_bottom_to_top() {
+    let src = r##"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos aux.sender: 0,0
+# @bebou pos aux.signer: 0,140
+
+classes: {
+  muted: {
+    style.stroke: "#6E6E73"
+  }
+}
+
+aux: Utility Skills {
+  class: muted
+  sender: Mail Dispatch { class: muted }
+  signer: Signature Tool { class: muted }
+}
+
+aux.sender -> aux.signer: sign { class: muted }
+"##;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (_, _, routed, _) = eng.inspect();
+    let e = &routed[0];
+
+    assert_eq!(e.s_side, Side::Bottom, "expected Bottom exit, got {:?}", e.s_side);
+    assert_eq!(e.t_side, Side::Top, "expected Top arrival, got {:?}", e.t_side);
+    assert_eq!(
+        e.control_pts.len().saturating_sub(2),
+        0,
+        "expected 0-bend straight vertical arrow, got pts={:?}",
+        e.control_pts
+    );
+    assert_eq!(report.own_box_wrap_count, 0);
+}
+
+/// Comment #4: Dense labeled hub-and-spoke cluster inside a nested compound diagram
+/// (with short `@bebou edge-length: 85`) must keep generous inter-card gaps, inline
+/// labels, and zero edge-to-box skimming (< 12 px).
+#[test]
+fn labeled_hub_cluster_keeps_generous_card_gaps_and_zero_box_skim() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou edge-length: 85
+# @bebou group-gap: 36
+
+outer_a: Platform Repos {
+  core: Main Runtime
+  cli: Diagram CLI
+  hub: CI Hub
+  svc_a: Service Alpha
+  svc_b: Service Beta
+  svc_c: Service Gamma
+  docs: Spec Docs
+}
+
+outer_b: Operations {
+  sub_ops: Agents {
+    planner: Planner
+    runner: Runner
+  }
+  sub_tools: Tools {
+    tool_1: Tool One
+    tool_2: Tool Two
+    tool_3: Tool Three
+  }
+}
+
+outer_c: External {
+  sub_ext: Cloud {
+    api: Cloud API
+    store: Object Store
+  }
+}
+
+outer_a.cli -> outer_a.core: bridge
+outer_a.docs -> outer_a.core: spec
+outer_a.core -> outer_a.hub: deploy.yml
+outer_a.cli -> outer_a.hub: deploy.yml
+outer_a.svc_a -> outer_a.hub: deploy.yml
+outer_a.svc_b -> outer_a.hub: deploy.yml
+outer_a.svc_c -> outer_a.hub: deploy.yml
+outer_b.sub_ops.planner -> outer_b.sub_ops.runner: task
+outer_b.sub_ops.runner -> outer_b.sub_tools.tool_1: run
+outer_b.sub_ops.runner -> outer_b.sub_tools.tool_2: render
+outer_b.sub_ops.runner -> outer_a.core: engine
+outer_b.sub_ops.planner -> outer_c.sub_ext.store: sync
+outer_b.sub_tools.tool_3 -> outer_c.sub_ext.api: media
+outer_b.sub_tools.tool_1 -> outer_a.svc_a: capture
+outer_b.sub_tools.tool_2 -> outer_a.svc_b: build
+outer_b.sub_tools.tool_3 -> outer_a.svc_c: publish
+outer_c.sub_ext.api -> outer_c.sub_ext.store: archive
+outer_c.sub_ext.store -> outer_a.hub: webhook
+outer_a.core -> outer_c.sub_ext.api: call
+outer_a.svc_a -> outer_b.sub_ops.planner: alert
+outer_a.svc_b -> outer_b.sub_ops.runner: metric
+outer_a.svc_c -> outer_b.sub_tools.tool_1: trace
+outer_b.sub_ops.planner -> outer_b.sub_tools.tool_3: schedule
+outer_b.sub_tools.tool_2 -> outer_a.docs: docs
+outer_a.docs -> outer_b.sub_ops.runner: rules
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (graph, layout, _, _) = eng.inspect();
+
+    // Measure minimum vertical center-gap between stacked siblings inside `outer_a`.
+    let core_i = graph.leaves.iter().position(|l| l.id == "outer_a.core").unwrap();
+    let hub_i = graph.leaves.iter().position(|l| l.id == "outer_a.hub").unwrap();
+    let core_r = layout.node_rect(core_i);
+    let hub_r = layout.node_rect(hub_i);
+    let vert_gap = (core_r.min_y.max(hub_r.min_y) - core_r.max_y.min(hub_r.max_y)).max(0.0);
+    let horiz_gap = (core_r.min_x.max(hub_r.min_x) - core_r.max_x.min(hub_r.max_x)).max(0.0);
+    let sep = vert_gap.max(horiz_gap);
+
+    assert!(
+        sep >= 54.0,
+        "expected >= 54 px gap between hub & core in dense cluster, got {sep:.1} px (v={vert_gap:.1}, h={horiz_gap:.1})"
+    );
+    assert_eq!(report.short_stub_count, 0, "short_stub_count={}", report.short_stub_count);
+    let (_, _, routed_dbg, _) = eng.inspect();
+    let mut skim_info = Vec::new();
+    for (ei, r) in routed_dbg.iter().enumerate() {
+        let e = &graph.edges[ei];
+        for (si, w) in r.control_pts.windows(2).enumerate() {
+            let (ax, ay) = w[0];
+            let (bx, by) = w[1];
+            for k in 0..graph.leaves.len() {
+                if k == e.from || k == e.to {
+                    if si == 0 && k == e.from { continue; }
+                    if si + 2 == r.control_pts.len() && k == e.to { continue; }
+                    if r.control_pts.len() < 3 { continue; }
+                }
+                let rr = layout.node_rect(k);
+                let x0 = ax.min(bx); let x1 = ax.max(bx);
+                let y0 = ay.min(by); let y1 = ay.max(by);
+                let dx = (rr.min_x - x1).max(0.0).max(x0 - rr.max_x);
+                let dy = (rr.min_y - y1).max(0.0).max(y0 - rr.max_y);
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < 12.0 {
+                    skim_info.push(format!(
+                        "{}->{} ({}) seg#{}/{} ({:.1},{:.1})->({:.1},{:.1}) near {} d={:.2}",
+                        graph.leaves[e.from].id, graph.leaves[e.to].id, e.label,
+                        si, r.control_pts.len()-1, ax, ay, bx, by, graph.leaves[k].id, d
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        report.min_edge_box_gap_px.unwrap_or(99.0) >= 10.0,
+        "expected min_edge_box_gap_px >= 10.0, got {:?} details={skim_info:?}",
+        report.min_edge_box_gap_px
+    );
+    assert_eq!(
+        report.edge_box_skim_count, 0,
+        "expected 0 skimming edges (< 12 px), got {} (min_gap={:?}) details={skim_info:?}",
+        report.edge_box_skim_count, report.min_edge_box_gap_px
+    );
+    let (_, _, _, labels_dbg) = eng.inspect();
+    let detached_info: Vec<String> = labels_dbg
+        .iter()
+        .filter_map(|lp| {
+            let e = &graph.edges[lp.edge_idx];
+            let r = &routed_dbg[lp.edge_idx];
+            let near = r.nearest_point(lp.x, lp.y);
+            let dist = ((lp.x - near.0).powi(2) + (lp.y - near.1).powi(2)).sqrt();
+            let half_diag = (lp.w * 0.5).hypot(lp.h * 0.5);
+            let rect_dist = ((near.0 - lp.x).abs() - lp.w * 0.5)
+                .max(0.0)
+                .hypot(((near.1 - lp.y).abs() - lp.h * 0.5).max(0.0));
+            if rect_dist > 14.0 {
+                Some(format!(
+                    "{}->{} ({}) lbl=({:.1},{:.1}) {}x{} near=({:.1},{:.1}) rect_d={:.1} c_d={:.1} hd={:.1} total_len={:.1}",
+                    graph.leaves[e.from].id, graph.leaves[e.to].id, e.label,
+                    lp.x, lp.y, lp.w, lp.h, near.0, near.1, rect_dist, dist, half_diag, r.total_len
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        report.detached_leader_count, 0,
+        "expected 0 detached leaders in spacious hub cluster, got {} details={detached_info:?}",
+        report.detached_leader_count
+    );
+}
+
+/// Comment #5: A passing cross-zone edge must route around a foreign subgroup box
+/// (e.g. swapping exit ports with a sibling edge entering that subgroup) instead of
+/// piercing through the foreign group's interior.
+#[test]
+fn passing_edge_routes_around_foreign_group_via_port_order() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos workspace.agents.runner: 0,0
+# @bebou pos workspace.guides.guide_a: 240,260
+# @bebou pos workspace.guides.guide_b: 520,260
+# @bebou pos workspace.guides.guide_c: 380,380
+# @bebou pos target_zone.engine: 380,680
+
+workspace: Main Workspace {
+  agents: Core Agents {
+    runner: Build Runner
+  }
+  guides: Guide Library {
+    guide_a: Guide Alpha
+    guide_b: Guide Beta
+    guide_c: Guide Gamma
+  }
+}
+
+target_zone: Downstream {
+  engine: Native Engine
+}
+
+workspace.guides.guide_b -> workspace.agents.runner: cover clip
+workspace.agents.runner -> target_zone.engine: native cli
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert_eq!(
+        report.foreign_group_intrusions, 0,
+        "expected 0 foreign-group intrusions for passing edge, got {}",
+        report.foreign_group_intrusions
+    );
+    assert_eq!(report.double_crossing_pairs, 0);
+}

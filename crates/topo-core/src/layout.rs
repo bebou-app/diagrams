@@ -37,6 +37,8 @@ pub struct LayoutState {
     nested_compound: bool,
     compact_anchors: Vec<(f32, f32)>,
     node_degree: Vec<u16>,
+    base_zone_gap: f32,
+    label_sizes: Vec<(f32, f32)>,
     group_inner_gaps: Vec<f32>,
     root_corridor_gap: f32,
     pub group_boxes: Vec<Rect>,
@@ -74,6 +76,8 @@ impl LayoutState {
             nested_compound: false,
             compact_anchors: Vec::new(),
             node_degree: Vec::new(),
+            base_zone_gap: 64.0,
+            label_sizes: Vec::new(),
             group_inner_gaps: Vec::new(),
             root_corridor_gap: 64.0,
             group_boxes: Vec::new(),
@@ -135,8 +139,17 @@ impl LayoutState {
             }
         }
 
+        let empty_labels: Vec<(f32, f32)> = Vec::new();
         let (compact_seeds, group_inner_gaps, root_corridor_gap) = if nested_compound {
-            compute_hierarchical_compound_seeds(graph, &w, &h, &node_degree, &read_rank, cfg.zone_gap)
+            compute_hierarchical_compound_seeds(
+                graph,
+                &w,
+                &h,
+                &node_degree,
+                &read_rank,
+                &empty_labels,
+                cfg.zone_gap,
+            )
         } else if compact_2d {
             (
                 compute_compact_2d_seeds(graph, &read_rank, &cluster_idx_for_leaf, num_clusters, cfg.zone_gap),
@@ -203,6 +216,8 @@ impl LayoutState {
             nested_compound,
             compact_anchors,
             node_degree,
+            base_zone_gap: cfg.zone_gap,
+            label_sizes: empty_labels,
             group_inner_gaps,
             root_corridor_gap,
             group_boxes: vec![Rect::new(0.0, 0.0, 0.0, 0.0); g],
@@ -232,12 +247,14 @@ impl LayoutState {
         let (cluster_idx_for_leaf, cluster_rank_for_leaf, num_clusters) =
             ordered_cluster_indices(graph, &self.read_rank, &self.is_entry);
         let compact_seeds = if self.nested_compound {
+            self.base_zone_gap = cfg.zone_gap;
             let (seeds, inner_gaps, root_gap) = compute_hierarchical_compound_seeds(
                 graph,
                 &self.w,
                 &self.h,
                 &self.node_degree,
                 &self.read_rank,
+                &self.label_sizes,
                 cfg.zone_gap,
             );
             self.group_inner_gaps = inner_gaps;
@@ -288,6 +305,11 @@ impl LayoutState {
         self.reheat(0.55);
     }
 
+    pub fn set_label_sizes(&mut self, sizes: &[(f32, f32)]) {
+        self.label_sizes.clear();
+        self.label_sizes.extend_from_slice(sizes);
+    }
+
     pub fn set_node_sizes(&mut self, graph: &GraphIR, widths: &[f32], heights: &[f32]) {
         let n = self.w.len().min(widths.len()).min(heights.len());
         for i in 0..n {
@@ -296,7 +318,7 @@ impl LayoutState {
                 self.h[i] = heights[i];
             }
         }
-        // Re-pack nested compound layouts with exact measured card dimensions before physics starts
+        // Re-pack nested compound layouts with exact measured card & label dimensions before physics starts
         if self.nested_compound && self.alpha > 0.99 {
             let (seeds, inner_gaps, root_gap) = compute_hierarchical_compound_seeds(
                 graph,
@@ -304,7 +326,8 @@ impl LayoutState {
                 &self.h,
                 &self.node_degree,
                 &self.read_rank,
-                self.root_corridor_gap,
+                &self.label_sizes,
+                self.base_zone_gap,
             );
             self.group_inner_gaps = inner_gaps;
             self.root_corridor_gap = root_gap;
@@ -335,12 +358,14 @@ impl LayoutState {
             ordered_cluster_indices(graph, &self.read_rank, &self.is_entry);
         if self.compact_2d {
             let compact_seeds = if self.nested_compound {
+                self.base_zone_gap = cfg.zone_gap;
                 let (seeds, inner_gaps, root_gap) = compute_hierarchical_compound_seeds(
                     graph,
                     &self.w,
                     &self.h,
                     &self.node_degree,
                     &self.read_rank,
+                    &self.label_sizes,
                     cfg.zone_gap,
                 );
                 self.group_inner_gaps = inner_gaps;
@@ -427,6 +452,8 @@ impl LayoutState {
             } else {
                 (30.0f32, 54.0f32, 32.0f32)
             }
+        } else if grp.shape == NodeShape::Deployment {
+            (28.0f32, 54.0f32, 26.0f32)
         } else {
             (28.0f32, 44.0f32, 26.0f32)
         };
@@ -527,7 +554,7 @@ impl LayoutState {
                 min_x + 8.0,
                 min_y - 10.0,
                 (min_x + 12.0 + title_w).min(max_x - 4.0),
-                min_y + 26.0,
+                min_y + 21.5,
             )
         };
     }
@@ -621,7 +648,12 @@ impl LayoutState {
             } else {
                 (e.label.chars().count() as f32 * 3.4).min(76.0)
             };
-            let ideal = cfg.spring_len * if same_group { 0.84 } else { 1.36 } + label_bonus;
+            let mut ideal = cfg.spring_len * if same_group { 0.84 } else { 1.36 } + label_bonus;
+            if self.nested_compound && same_group {
+                let floor_x = (self.w[u] + self.w[v]) * 0.5 + 64.0;
+                let floor_y = (self.h[u] + self.h[v]) * 0.5 + 62.0;
+                ideal = ideal.max(floor_x.min(floor_y) + label_bonus * 0.5);
+            }
             let stiffness = if e.is_residual {
                 0.026
             } else if same_group {
@@ -927,10 +959,13 @@ impl LayoutState {
         if n < 2 {
             return;
         }
-        let pad_x = 42.0f32;
-        let pad_y = 34.0f32;
-        let hub_bonus_x: f32 = if self.nested_compound { 16.0 } else { 0.0 };
-        let hub_bonus_y: f32 = if self.nested_compound { 14.0 } else { 0.0 };
+        let (pad_x, pad_y, hub_bonus_x, hub_bonus_y) = if self.nested_compound {
+            (64.0f32, 56.0f32, 24.0f32, 18.0f32)
+        } else if n >= 14 && self.group_boxes.len() >= 4 {
+            (84.0f32, 56.0f32, 24.0f32, 18.0f32)
+        } else {
+            (42.0f32, 34.0f32, 0.0f32, 0.0f32)
+        };
         let max_half_w = self.w.iter().copied().fold(0.0f32, f32::max) * 0.5 + hub_bonus_x;
 
         for _ in 0..passes {
@@ -1426,17 +1461,85 @@ fn eval_crossing_cost(graph: &GraphIR, x: &[f32], y: &[f32], active: &[(usize, u
     (crossings, wire)
 }
 
+/// Count non-endpoint leaf boxes sitting directly inside the narrow direct sight corridor between
+/// connected node centers `(u, v)` (captures obstacle boxes parked in front of straight/L wires).
+fn count_sight_occlusions(
+    xs: &[f32],
+    ys: &[f32],
+    w: &[f32],
+    h: &[f32],
+    active: &[(usize, usize)],
+) -> usize {
+    let n = xs.len();
+    let mut occ = 0usize;
+    for &(u, v) in active {
+        if u == v || u >= n || v >= n {
+            continue;
+        }
+        let ux0 = xs[u] - w[u] * 0.5;
+        let ux1 = xs[u] + w[u] * 0.5;
+        let uy0 = ys[u] - h[u] * 0.5;
+        let uy1 = ys[u] + h[u] * 0.5;
+        let vx0 = xs[v] - w[v] * 0.5;
+        let vx1 = xs[v] + w[v] * 0.5;
+        let vy0 = ys[v] - h[v] * 0.5;
+        let vy1 = ys[v] + h[v] * 0.5;
+
+        let x_ov = ux1.min(vx1) - ux0.max(vx0);
+        let y_ov = uy1.min(vy1) - uy0.max(vy0);
+        if x_ov > 4.0 {
+            let mx = (ux1.min(vx1) + ux0.max(vx0)) * 0.5;
+            let lo_y = uy1.min(vy1);
+            let hi_y = uy0.max(vy0);
+            if lo_y < hi_y {
+                for k in 0..n {
+                    if k == u || k == v {
+                        continue;
+                    }
+                    let kx0 = xs[k] - w[k] * 0.5 - 6.0;
+                    let kx1 = xs[k] + w[k] * 0.5 + 6.0;
+                    let ky0 = ys[k] - h[k] * 0.5;
+                    let ky1 = ys[k] + h[k] * 0.5;
+                    if mx >= kx0 && mx <= kx1 && ky1 > lo_y && ky0 < hi_y {
+                        occ += 1;
+                    }
+                }
+            }
+        } else if y_ov > 4.0 {
+            let my = (uy1.min(vy1) + uy0.max(vy0)) * 0.5;
+            let lo_x = ux1.min(vx1);
+            let hi_x = ux0.max(vx0);
+            if lo_x < hi_x {
+                for k in 0..n {
+                    if k == u || k == v {
+                        continue;
+                    }
+                    let kx0 = xs[k] - w[k] * 0.5;
+                    let kx1 = xs[k] + w[k] * 0.5;
+                    let ky0 = ys[k] - h[k] * 0.5 - 6.0;
+                    let ky1 = ys[k] + h[k] * 0.5 + 6.0;
+                    if my >= ky0 && my <= ky1 && kx1 > lo_x && kx0 < hi_x {
+                        occ += 1;
+                    }
+                }
+            }
+        }
+    }
+    occ
+}
+
 /// Bottom-up hierarchical compound packer for large nested graphs (`n > 24`, nested subgroups).
-/// Packs every leaf-only subgroup into a crisp card grid with hub breathing, packs nested compound
-/// groups with traffic-proportional inner corridors and affinity ordering, then solves an optimal
-/// 2D macro layout for root domains targeting balanced `~1.55:1` executive aspect ratio and wide
-/// inter-group routing highways. Returns `(seeds_and_anchors, group_inner_gaps, root_corridor_gap)`.
+/// Packs every leaf-only subgroup into a crisp card grid with label-aware gutters and hub breathing,
+/// packs nested compound groups with traffic-proportional inner corridors and affinity ordering, then
+/// solves an optimal 2D macro layout for root domains with strong Gestalt inter-cluster separation.
+/// Returns `(seeds_and_anchors, group_inner_gaps, root_corridor_gap)`.
 fn compute_hierarchical_compound_seeds(
     graph: &GraphIR,
     w: &[f32],
     h: &[f32],
     node_degree: &[u16],
     read_rank: &[f32],
+    label_sizes: &[(f32, f32)],
     zone_gap: f32,
 ) -> (Vec<((f32, f32), (f32, f32))>, Vec<f32>, f32) {
     let n = graph.leaves.len();
@@ -1491,10 +1594,10 @@ fn compute_hierarchical_compound_seeds(
         }
     }
 
-    let mut group_inner_gaps = vec![(zone_gap * 0.96).max(62.0); g];
+    let mut group_inner_gaps = vec![(zone_gap * 1.15).max(82.0); g];
     for gi in 0..g {
         let t = group_internal_cross[gi] as f32;
-        group_inner_gaps[gi] = zone_gap.max(66.0 + (t * 6.8).min(104.0));
+        group_inner_gaps[gi] = zone_gap.max(82.0 + (t * 7.2).min(116.0));
     }
 
     // Per-group local leaf positions relative to group center (0, 0), and packed (width, height)
@@ -1559,12 +1662,25 @@ fn compute_hierarchical_compound_seeds(
         }
 
         let avg_deg: f32 = ordered.iter().map(|&li| node_degree[li] as f32).sum::<f32>() / k as f32;
-        let has_labeled_internal = graph.edges.iter().any(|e| {
-            !e.label.is_empty()
+        let mut max_lbl_w = 0.0f32;
+        let mut max_lbl_h = 0.0f32;
+        let mut has_labeled_internal = false;
+        for (ei, e) in graph.edges.iter().enumerate() {
+            if !e.label.is_empty()
                 && e.from != e.to
                 && leaves.contains(&e.from)
                 && leaves.contains(&e.to)
-        });
+            {
+                has_labeled_internal = true;
+                let (lw, lh) = label_sizes
+                    .get(ei)
+                    .copied()
+                    .filter(|&(a, b)| a > 4.0 && b > 4.0)
+                    .unwrap_or_else(|| crate::labels::default_label_dims(&e.label));
+                max_lbl_w = max_lbl_w.max(lw);
+                max_lbl_h = max_lbl_h.max(lh);
+            }
+        }
         let cols = if k <= 2 {
             k
         } else if k == 3 && avg_deg >= 4.0 {
@@ -1575,19 +1691,24 @@ fn compute_hierarchical_compound_seeds(
         };
         let rows = k.div_ceil(cols);
 
-        // Give labeled & high-degree internal corridors enough width for 2+ tracks and pills without canvas sprawl.
+        // Label-aware intra-group gutters so pills sit inline on straight wires without dotted leaders.
         let max_deg = ordered.iter().map(|&li| node_degree[li]).max().unwrap_or(0);
-        let base_gx = if has_labeled_internal { 78.0f32 } else { 60.0f32 };
-        let base_gy = if has_labeled_internal { 64.0f32 } else { 50.0f32 };
-        let gx = if max_deg >= 5 || avg_deg >= 4.0 {
-            base_gx.max(96.0)
+        let is_hub_block = max_deg >= 5 || avg_deg >= 4.0;
+        let gx = if has_labeled_internal {
+            let base = (max_lbl_w + 42.0).clamp(110.0, 156.0);
+            if is_hub_block { base.max(122.0) } else { base }
+        } else if is_hub_block {
+            96.0
         } else {
-            base_gx
+            66.0
         };
-        let gy = if max_deg >= 5 || avg_deg >= 4.0 {
-            base_gy.max(74.0)
+        let gy = if has_labeled_internal {
+            let base = (max_lbl_h + 62.0).clamp(84.0, 108.0);
+            if is_hub_block { base.max(92.0) } else { base }
+        } else if is_hub_block {
+            74.0
         } else {
-            base_gy
+            54.0
         };
 
         let mut col_w = vec![0.0f32; cols];
@@ -1833,14 +1954,14 @@ fn compute_hierarchical_compound_seeds(
         }
     }
 
-    // Scale inter-root highway corridors by the busiest seam, capped tightly to preserve readable density & ~1.5 aspect.
+    // Strong Gestalt inter-cluster highway separation (~1.4-1.7x intra-group gutters).
     let busiest_seam = r_aff
         .iter()
         .flat_map(|row| row.iter())
         .copied()
         .max()
         .unwrap_or(0) as f32;
-    let seam_gap = (84.0 + busiest_seam * 11.5).clamp(92.0, 174.0);
+    let seam_gap = (126.0 + busiest_seam * 11.5).clamp(138.0, 212.0);
     let macro_gap_x = zone_gap.max(seam_gap + 14.0);
     let macro_gap_y = zone_gap.max(seam_gap - 4.0);
     let root_corridor_gap = macro_gap_x.min(macro_gap_y);
@@ -1992,11 +2113,13 @@ fn compute_hierarchical_compound_seeds(
                 let cy = (min_y + max_y) * 0.5;
                 // Horizontal flip
                 let (c0, w0) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                let o0 = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
                 for &u in leaves {
                     xs[u] = 2.0 * cx - xs[u];
                 }
                 let (c1, w1) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
-                if c1 < c0 || (c1 == c0 && w1 < w0 - 2.0) {
+                let o1 = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
+                if (c1, o1) < (c0, o0) || ((c1, o1) == (c0, o0) && w1 < w0 - 2.0) {
                     improved = true;
                 } else {
                     for &u in leaves {
@@ -2005,11 +2128,13 @@ fn compute_hierarchical_compound_seeds(
                 }
                 // Vertical flip
                 let (c0, w0) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                let o0 = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
                 for &u in leaves {
                     ys[u] = 2.0 * cy - ys[u];
                 }
                 let (c1, w1) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
-                if c1 < c0 || (c1 == c0 && w1 < w0 - 2.0) {
+                let o1 = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
+                if (c1, o1) < (c0, o0) || ((c1, o1) == (c0, o0) && w1 < w0 - 2.0) {
                     improved = true;
                 } else {
                     for &u in leaves {
@@ -2027,10 +2152,12 @@ fn compute_hierarchical_compound_seeds(
                     for b_i in (a_i + 1)..leaves.len() {
                         let v = leaves[b_i];
                         let (c0, w0) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
+                        let o0 = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
                         xs.swap(u, v);
                         ys.swap(u, v);
                         let (c1, w1) = eval_crossing_cost(graph, &xs, &ys, &active_edges);
-                        if c1 < c0 || (c1 == c0 && w1 < w0 - 2.0) {
+                        let o1 = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
+                        if (c1, o1) < (c0, o0) || ((c1, o1) == (c0, o0) && w1 < w0 - 2.0) {
                             improved = true;
                         } else {
                             xs.swap(u, v);
@@ -2041,6 +2168,127 @@ fn compute_hierarchical_compound_seeds(
             }
             if !improved {
                 break;
+            }
+        }
+        // Post-swap Blocker Escape pass: relocate low-degree obstacle leaves (`deg <= 3`) sitting
+        // directly across another edge's sight corridor to a clear peripheral slot beside their group
+        // if it strictly improves `(crossings, sight_occlusions)` without overlapping siblings/roots.
+        if n >= 12 {
+            let mut cur_c = eval_crossing_cost(graph, &xs, &ys, &active_edges).0;
+            let mut cur_o = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
+            let root_of_leaf = |li: usize| -> Option<usize> {
+                let mut cur = graph.leaves[li].parent;
+                let mut last = cur;
+                while let Some(pg) = cur {
+                    last = Some(pg);
+                    cur = graph.groups[pg].parent;
+                }
+                last
+            };
+            let bounds_of_leaves = |leaves: &[usize], cxs: &[f32], cys: &[f32]| -> Rect {
+                let mut x0 = f32::INFINITY;
+                let mut y0 = f32::INFINITY;
+                let mut x1 = f32::NEG_INFINITY;
+                let mut y1 = f32::NEG_INFINITY;
+                for &li in leaves {
+                    x0 = x0.min(cxs[li] - w[li] * 0.5);
+                    y0 = y0.min(cys[li] - h[li] * 0.5);
+                    x1 = x1.max(cxs[li] + w[li] * 0.5);
+                    y1 = y1.max(cys[li] + h[li] * 0.5);
+                }
+                Rect::new(x0, y0, x1, y1)
+            };
+            if cur_o > 0 {
+                let min_gx = 52.0f32;
+                let min_gy = 44.0f32;
+                for li in 0..n {
+                    if node_degree[li] > 3 {
+                        continue;
+                    }
+                    let Some(pg) = graph.leaves[li].parent else { continue };
+                    let my_root = root_of_leaf(li);
+                    let orig_x = xs[li];
+                    let orig_y = ys[li];
+                    let mut best_cand: Option<(usize, usize, f32, f32)> = None;
+                    let step_x = w[li] + 104.0;
+                    let step_y = h[li] + 76.0;
+                    let shifts = [
+                        (step_x, 0.0),
+                        (-step_x, 0.0),
+                        (0.0, step_y),
+                        (0.0, -step_y),
+                    ];
+                    for (dx, dy) in shifts {
+                        let nx = orig_x + dx;
+                        let ny = orig_y + dy;
+                        let mut blocked = false;
+                        for k in 0..n {
+                            if k == li {
+                                continue;
+                            }
+                            let req_x = (w[li] + w[k]) * 0.5 + min_gx;
+                            let req_y = (h[li] + h[k]) * 0.5 + min_gy;
+                            if (nx - xs[k]).abs() < req_x && (ny - ys[k]).abs() < req_y {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if blocked {
+                            continue;
+                        }
+                        // Ensure shifted leaf doesn't intrude into any sibling child_group bbox.
+                        let lr = Rect::from_center(nx, ny, w[li] + 24.0, h[li] + 24.0);
+                        for &cg in &graph.groups[pg].child_groups {
+                            let cb = bounds_of_leaves(&graph.groups[cg].all_leaves, &xs, &ys);
+                            if cb.width() > 0.0 && lr.intersects(&cb.expand(24.0, 24.0)) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if blocked {
+                            continue;
+                        }
+                        xs[li] = nx;
+                        ys[li] = ny;
+                        // Ensure parent root bbox stays clear of other root groups & aspect stays <= 2.15.
+                        if let Some(mr) = my_root {
+                            let mb = bounds_of_leaves(&graph.groups[mr].all_leaves, &xs, &ys).expand(46.0, 64.0);
+                            for &or in &graph.root_groups {
+                                if or == mr {
+                                    continue;
+                                }
+                                let ob = bounds_of_leaves(&graph.groups[or].all_leaves, &xs, &ys).expand(46.0, 64.0);
+                                if mb.intersects(&ob) {
+                                    blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !blocked {
+                            let all_b = bounds_of_leaves(&(0..n).collect::<Vec<_>>(), &xs, &ys);
+                            let ar = all_b.width().max(1.0) / all_b.height().max(1.0);
+                            let ar_sym = ar.max(1.0 / ar.max(0.01));
+                            if ar_sym <= 2.15 {
+                                let nc = eval_crossing_cost(graph, &xs, &ys, &active_edges).0;
+                                let no = count_sight_occlusions(&xs, &ys, w, h, &active_edges);
+                                if (nc, no) < (cur_c, cur_o) {
+                                    let better = best_cand.map_or(true, |(bc, bo, _, _)| (nc, no) < (bc, bo));
+                                    if better {
+                                        best_cand = Some((nc, no, nx, ny));
+                                    }
+                                }
+                            }
+                        }
+                        xs[li] = orig_x;
+                        ys[li] = orig_y;
+                    }
+                    if let Some((bc, bo, bx, by)) = best_cand {
+                        xs[li] = bx;
+                        ys[li] = by;
+                        cur_c = bc;
+                        cur_o = bo;
+                    }
+                }
             }
         }
         // Cold post-pack lane-alignment pass: shift unblocked leaf nodes onto shared X or Y axes
