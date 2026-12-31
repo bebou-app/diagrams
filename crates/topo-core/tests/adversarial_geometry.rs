@@ -362,3 +362,151 @@ workspace.agents.runner -> target_zone.engine: native cli
     );
     assert_eq!(report.double_crossing_pairs, 0);
 }
+
+/// Critic Defect #1: A label pill placed on a vertical edge must never sit squarely over a
+/// perpendicular foreign horizontal edge crossing it.
+#[test]
+fn label_pill_never_occludes_perpendicular_foreign_edge() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos top_node: 0,0
+# @bebou pos left_node: -200,140
+# @bebou pos bot_node: 0,280
+# @bebou pos right_node: 200,140
+
+top_node: Top Service
+left_node: Left Service
+bot_node: Bottom Hub
+right_node: Right Service
+
+top_node -> bot_node: deploy
+left_node -> right_node: link
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert_eq!(
+        report.label_foreign_edge_overlap_count, 0,
+        "expected 0 label-over-foreign-edge overlaps, got {} (edges={:?})",
+        report.label_foreign_edge_overlap_count, report.label_overlap_edges
+    );
+}
+
+/// Critic Defect #2: A hub fanning edges out to left, bottom, right-upper, and right-lower
+/// targets must order exit ports cleanly so edges avoid unnecessary crossings.
+#[test]
+fn hub_bottom_fan_orders_ports_without_avoidable_crossings() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos hub: 0,0
+# @bebou pos left_t: -240,180
+# @bebou pos down_t: 0,340
+# @bebou pos right_hi: 260,130
+# @bebou pos right_lo: 260,240
+
+hub: Central Hub
+left_t: Left Tool
+down_t: Native CLI
+right_hi: Upper Format
+right_lo: Lower Format
+
+hub -> left_t: captures
+left_t -> hub: gates
+hub -> down_t: cli
+hub -> right_hi: wide
+hub -> right_lo: tall
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert!(
+        report.raw_crossings <= 1,
+        "expected <= 1 crossing on ordered hub fan-out, got {} (port_inversions={})",
+        report.raw_crossings, report.port_order_inversions
+    );
+    assert_eq!(report.double_crossing_pairs, 0);
+}
+
+/// Critic Defect #3: An edge heading right must not wrap leftward around an unrelated
+/// side group positioned to the left of the source node.
+#[test]
+fn route_avoids_leftward_u_wrap_around_unrelated_side_group() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos side_grp.a: -360,80
+# @bebou pos side_grp.b: -180,80
+# @bebou pos side_grp.c: -360,220
+# @bebou pos side_grp.d: -180,220
+# @bebou pos src_node: 80,0
+# @bebou pos blocker: 80,140
+# @bebou pos dst_node: 440,180
+
+side_grp: Side Tools {
+  a: Tool A
+  b: Tool B
+  c: Tool C
+  d: Tool D
+}
+
+src_node: Config Hub
+blocker: Knowledge Base
+dst_node: Remote Repo
+
+src_node -> dst_node: routes
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (graph, layout, routed, _) = eng.inspect();
+    let si = graph.leaves.iter().position(|l| l.id == "src_node").unwrap();
+    let src_left = layout.node_rect(si).min_x;
+    let min_x = routed[0].control_pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+
+    assert!(
+        min_x >= src_left - 24.0,
+        "expected edge heading right to stay east of src_left ({src_left:.1}), wrapped to min_x={min_x:.1} (pts={:?})",
+        routed[0].control_pts
+    );
+    assert!(report.u_turn_count == 0, "expected 0 U-turns, got {}", report.u_turn_count);
+    assert!(
+        report.edge_border_hug_frac < 0.05,
+        "expected border hug frac < 0.05, got {:.3}",
+        report.edge_border_hug_frac
+    );
+}
+
+/// Critic Defect #5: Two long edges traversing a shared corridor around an obstacle group
+/// must maintain >= 12 px parallel separation instead of fusing visually.
+#[test]
+fn parallel_corridor_maintains_minimum_12px_lane_gap() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos src_node: 360,0
+# @bebou pos wall.w1: -60,140
+# @bebou pos wall.w2: 140,140
+# @bebou pos dst_a: -260,340
+# @bebou pos dst_b: 180,360
+
+src_node: Rust Crate
+wall: Obstacle Group {
+  w1: Wall Left
+  w2: Wall Right
+}
+dst_a: Target A
+dst_b: Target B
+
+src_node -> dst_a: path a
+src_node -> dst_b: path b
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert!(
+        report.min_parallel_gap_px.unwrap_or(99.0) >= 12.0,
+        "expected min_parallel_gap_px >= 12.0, got {:?}",
+        report.min_parallel_gap_px
+    );
+}

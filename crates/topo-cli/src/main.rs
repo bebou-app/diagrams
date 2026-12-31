@@ -122,6 +122,8 @@ struct MetricsReport {
     edges: usize,
     groups: usize,
     crossings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    straight_crossings: Option<usize>,
     bends: usize,
     bounds: [f32; 4],
     width: f32,
@@ -328,6 +330,7 @@ fn run() -> Result<ExitCode, String> {
                     edges: stats.edges,
                     groups: stats.groups,
                     crossings: stats.crossings,
+                    straight_crossings: None,
                     bends: stats.bends,
                     bounds: stats.bounds,
                     width: stats.pixel_width as f32,
@@ -368,13 +371,17 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let (graph, layout, _, _) = engine.inspect();
-    let crossings = layout.straight_crossing_count(graph);
+    let straight_crossings = layout.straight_crossing_count(graph);
     let bends = count_ortho_bends(&engine);
     let cognitive = if cli.metrics_json {
         Some(engine.cognitive_load())
     } else {
         None
     };
+    let crossings = cognitive
+        .as_ref()
+        .map(|c| c.raw_crossings)
+        .unwrap_or(straight_crossings);
 
     match ext.as_str() {
         "svg" => {
@@ -395,6 +402,7 @@ fn run() -> Result<ExitCode, String> {
                         edges: load_res.edge_count,
                         groups: load_res.group_count,
                         crossings,
+                        straight_crossings: Some(straight_crossings),
                         bends,
                         bounds: load_res.bounds,
                         width: bw,
@@ -465,6 +473,7 @@ fn run() -> Result<ExitCode, String> {
                         edges: load_res.edge_count,
                         groups: load_res.group_count,
                         crossings,
+                        straight_crossings: Some(straight_crossings),
                         bends,
                         bounds: load_res.bounds,
                         width: rw,
@@ -545,6 +554,7 @@ fn run() -> Result<ExitCode, String> {
                         edges: load_res.edge_count,
                         groups: load_res.group_count,
                         crossings,
+                        straight_crossings: Some(straight_crossings),
                         bends,
                         bounds: load_res.bounds,
                         width: rw,

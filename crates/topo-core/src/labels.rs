@@ -285,7 +285,7 @@ pub fn solve_labels(
                             && other.bounds.intersects(&tight_wire_rect)
                             && edge_crosses_rect(other, tight_wire_rect)
                         {
-                            penalty_sum += cross_pen;
+                            penalty_sum += 16_000.0;
                         }
                     }
                 }
@@ -297,7 +297,7 @@ pub fn solve_labels(
                             && other.bounds.intersects(&tight_wire_rect)
                             && edge_crosses_rect(other, tight_wire_rect)
                         {
-                            penalty_sum += cross_pen;
+                            penalty_sum += 16_000.0;
                         }
                     }
                 }
@@ -634,6 +634,14 @@ pub fn solve_labels(
                             cost += 14_000.0;
                         }
                     }
+                    let wire_nr = nr.expand(2.5, 2.0);
+                    if routed
+                        .iter()
+                        .enumerate()
+                        .any(|(oj, other)| oj != cur.edge_idx && other.bounds.intersects(&wire_nr) && edge_crosses_rect(other, wire_nr))
+                    {
+                        cost += 12_000.0;
+                    }
                 }
                 if cost < best_cost {
                     best_cost = cost;
@@ -680,7 +688,14 @@ pub fn solve_labels(
                     .iter()
                     .enumerate()
                     .any(|(j, o)| j != idx && cand_r.expand(4.0, 3.0).intersects(&o.rect()));
-                if clear_obs && clear_lbl {
+                let clear_wire = prev_by_edge[cur.edge_idx].is_some() || {
+                    let wire_cr = cand_r.expand(2.5, 2.0);
+                    !routed
+                        .iter()
+                        .enumerate()
+                        .any(|(oj, other)| oj != cur.edge_idx && other.bounds.intersects(&wire_cr) && edge_crosses_rect(other, wire_cr))
+                };
+                if clear_obs && clear_lbl && clear_wire {
                     active[idx].x = cand_x;
                     active[idx].y = cand_y;
                 }
@@ -884,7 +899,7 @@ fn find_free_pocket(
                     + rad * 0.35
                     + long_leader
                     + border_hits * 750.0
-                    + wire_hits * 900.0
+                    + wire_hits * 12_000.0
                     + if lca_escape { 14_000.0 } else { 0.0 }
                     + if leader_hit { 30_000.0 } else { 0.0 }
             } else {

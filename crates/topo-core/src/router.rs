@@ -342,7 +342,7 @@ pub fn route_all_edges(
     let header_loose: Vec<Rect> = layout
         .group_headers
         .iter()
-        .map(|h| if h.width() > 0.0 { h.expand(6.0, 6.0) } else { *h })
+        .map(|h| if h.width() > 0.0 { h.expand(6.0, 10.0) } else { *h })
         .collect();
 
     let mut g_min_x = f32::INFINITY;
@@ -2373,6 +2373,33 @@ fn astar_ortho_free_anchors(
             } else {
                 0.0
             };
+            // Avoid hugging group borders in parallel (< 14 px) in free-anchor A* (Palmer common region).
+            let border_hug_cost = if seg_len > 8.0 && !group_boxes.is_empty() {
+                let horiz = ndir == 0;
+                let mid_x = (ax + bx) * 0.5;
+                let mid_y = (ay + by) * 0.5;
+                let hugs = group_boxes.iter().any(|gb| {
+                    if gb.width() <= 0.0 {
+                        return false;
+                    }
+                    if horiz {
+                        mid_x > gb.min_x + 4.0
+                            && mid_x < gb.max_x - 4.0
+                            && ((mid_y - gb.min_y).abs() < 14.0 || (mid_y - gb.max_y).abs() < 14.0)
+                    } else {
+                        mid_y > gb.min_y + 4.0
+                            && mid_y < gb.max_y - 4.0
+                            && ((mid_x - gb.min_x).abs() < 14.0 || (mid_x - gb.max_x).abs() < 14.0)
+                    }
+                });
+                if hugs {
+                    seg_len * 1.15 + 18.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             let shared_cost = seg_parallel_proximity_pen(ax, ay, bx, by, &local_used, is_large_graph);
             collect_seg_crossed_edges(ax, ay, bx, by, &local_used, &mut tmp_hits);
             let mut cross_cost = (tmp_hits.len() as f32) * cross_weight;
@@ -2404,7 +2431,7 @@ fn astar_ortho_free_anchors(
             }
 
             let next_state = (nj * nx + ni) * 3 + ndir;
-            let cand_g = item.g + seg_len + turn_cost + header_cost + foreign_cost + shared_cost + cross_cost;
+            let cand_g = item.g + seg_len + turn_cost + header_cost + foreign_cost + border_hug_cost + shared_cost + cross_cost;
             if cand_g < g_score[next_state] {
                 g_score[next_state] = cand_g;
                 parent[next_state] = item.state as u32;
@@ -3020,6 +3047,102 @@ fn untangle_node_ports_and_digons(
             if !swapped_any {
                 break;
             }
+        }
+    }
+
+    // Pass 2c: Pairwise same-face port swap — untangles crossing pairs sharing `(node, side)`
+    // even when full-face uniform re-sorting in Pass 2 was blocked by one adjacent obstacle/stub.
+    for _ in 0..2 {
+        let mut any_swapped = false;
+        for ni in 0..n {
+            for side_i in 0..4u8 {
+                let side = match side_i {
+                    0 => Side::Right,
+                    1 => Side::Left,
+                    2 => Side::Bottom,
+                    _ => Side::Top,
+                };
+                let mut inc: Vec<(usize, bool)> = Vec::new();
+                for (ei, e) in edges.iter().enumerate() {
+                    if !out[ei].is_ortho || e.from == e.to || out[ei].control_pts.len() < 3 {
+                        continue;
+                    }
+                    let (ss, ts, _) = edge_sides[ei];
+                    if e.from == ni && ss == side {
+                        inc.push((ei, true));
+                    } else if e.to == ni && ts == side {
+                        inc.push((ei, false));
+                    }
+                }
+                if inc.len() < 2 {
+                    continue;
+                }
+                for ai in 0..inc.len() {
+                    for bi in (ai + 1)..inc.len() {
+                        let (a, a_src) = inc[ai];
+                        let (b, b_src) = inc[bi];
+                        let pa = if a_src { start_ports[a] } else { end_ports[a] };
+                        let pb = if b_src { start_ports[b] } else { end_ports[b] };
+                        if (pa.0 - pb.0).abs() + (pa.1 - pb.1).abs() < 4.0 {
+                            continue;
+                        }
+                        let (cur_dig, cur_tot) = count_ortho_digons_and_crossings(out);
+                        let mut ta = out[a].control_pts.clone();
+                        let la = ta.len();
+                        if a_src {
+                            ta[0] = pb;
+                            if side.is_horizontal() { ta[1].1 = pb.1; } else { ta[1].0 = pb.0; }
+                        } else {
+                            ta[la - 1] = pb;
+                            if side.is_horizontal() { ta[la - 2].1 = pb.1; } else { ta[la - 2].0 = pb.0; }
+                        }
+                        let mut tb = out[b].control_pts.clone();
+                        let lb = tb.len();
+                        if b_src {
+                            tb[0] = pa;
+                            if side.is_horizontal() { tb[1].1 = pa.1; } else { tb[1].0 = pa.0; }
+                        } else {
+                            tb[lb - 1] = pa;
+                            if side.is_horizontal() { tb[lb - 2].1 = pa.1; } else { tb[lb - 2].0 = pa.0; }
+                        }
+                        let ta = simplify_ortho(ta);
+                        let tb = simplify_ortho(tb);
+                        let (ass, ats, _) = edge_sides[a];
+                        let (bss, bts, _) = edge_sides[b];
+                        let ea = &edges[a];
+                        let eb = &edges[b];
+                        if !has_no_hairpin(&ta)
+                            || !has_no_hairpin(&tb)
+                            || (ta.len() >= 3 && !ortho_stubs_ok(&ta, ass, ats, 22.0))
+                            || (tb.len() >= 3 && !ortho_stubs_ok(&tb, bss, bts, 22.0))
+                            || !ortho_path_clear(&ta, ea.from, ea.to, ass, ats, node_rects, padded_nodes)
+                            || !ortho_path_clear(&tb, eb.from, eb.to, bss, bts, node_rects, padded_nodes)
+                            || path_hits_any_rect(&ta, group_headers)
+                            || path_hits_any_rect(&tb, group_headers)
+                            || ortho_trial_has_immovable_collinear_overlap(a, &ta, out, collin_tol, false)
+                            || ortho_trial_has_immovable_collinear_overlap(b, &tb, out, collin_tol, false)
+                        {
+                            continue;
+                        }
+                        let old_a = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ta));
+                        let old_b = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, tb));
+                        let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                        if (ndig, ntot) < (cur_dig, cur_tot) {
+                            if a_src { start_ports[a] = pb; } else { end_ports[a] = pb; }
+                            if b_src { start_ports[b] = pa; } else { end_ports[b] = pa; }
+                            mem_pts[a] = out[a].control_pts.clone();
+                            mem_pts[b] = out[b].control_pts.clone();
+                            any_swapped = true;
+                        } else {
+                            out[a] = old_a;
+                            out[b] = old_b;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_swapped {
+            break;
         }
     }
 }
@@ -5786,7 +5909,7 @@ fn nudge_parallel_ortho_clusters(
                     -7.5 * pref_sign,
                 ];
                 let cur_cross = count_ortho_trial_crossings(seg.ei, &routed[seg.ei].control_pts, routed);
-                let max_tier: u8 = if min_neighbor_dist < 8.5 { 2 } else { 1 };
+                let max_tier: u8 = if min_neighbor_dist < 12.5 { 2 } else { 1 };
                 let mut best_trial: Option<(usize, f32, Vec<(f32, f32)>)> = None;
                 for obs_tier in 0..=max_tier {
                     let obs = match obs_tier {
