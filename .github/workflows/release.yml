@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build bebou-diagrams
+        run: cargo build --release --bin bebou-diagrams --target ${{ matrix.target }} --locked
+
+      - name: Package release archive
+        shell: bash
+        env:
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="bebou-diagrams-${TAG}-${{ matrix.target }}.tar.gz"
+          STAGE="dist/pkg"
+          rm -rf dist
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/bebou-diagrams" "$STAGE/"
+          cp README.md "$STAGE/"
+          tar -C "$STAGE" -czf "dist/${ARCHIVE}" bebou-diagrams README.md
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: bebou-diagrams-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum bebou-diagrams-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/bebou-diagrams-*.tar.gz
+            dist/SHA256SUMS.txt

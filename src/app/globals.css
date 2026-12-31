@@ -1106,6 +1106,38 @@ input[type="checkbox"] {
   background: var(--surface);
 }
 
+.help-cli-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.help-cmd {
+  display: block;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.help-doc-link {
+  align-self: flex-start;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.help-doc-link:hover {
+  text-decoration: underline;
+}
+
 /* Inspector Controls */
 .sec {
   display: flex;

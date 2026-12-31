@@ -115,6 +115,23 @@ export default function HelpMenu({
               ))}
             </ul>
           </div>
+
+          <div className="help-section">
+            <div className="help-section-title">CLI &amp; Docs</div>
+            <div className="help-callout">
+              <div className="help-cli-row">
+                <code className="help-cmd">brew install ppaci/tap/bebou-diagrams</code>
+                <a
+                  className="help-doc-link"
+                  href="https://github.com/bebou-app/diagrams#cli"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  CLI docs &amp; examples →
+                </a>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

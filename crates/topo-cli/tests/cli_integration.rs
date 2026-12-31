@@ -529,3 +529,74 @@ fn line_jump_hop_arcs_rendered_in_svg_and_png() {
     let img = image::load_from_memory(&png_bytes).expect("decode png");
     assert!(img.width() > 200 && img.height() > 150);
 }
+
+#[test]
+fn help_and_version_output_are_structured_and_clean() {
+    let help = run_cli(&["--help"]);
+    assert!(
+        help.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let stdout = String::from_utf8(help.stdout).expect("utf8 --help output");
+
+    for section in [
+        "Usage: bebou-diagrams",
+        "Input & Output:",
+        "Layout & Visual Declutter:",
+        "Video & Motion (MP4):",
+        "Inspection & Sharing:",
+        "EXAMPLES:",
+    ] {
+        assert!(
+            stdout.contains(section),
+            "--help missing section {section:?}:\n{stdout}"
+        );
+    }
+
+    for flag in [
+        "--out",
+        "--size",
+        "--scale",
+        "--theme",
+        "--minimal-cards",
+        "--collapse-labels",
+        "--focus",
+        "--detail",
+        "--fps",
+        "--duration",
+        "--all-intra",
+        "--encoder",
+        "--stages",
+        "--print-url",
+        "--metrics-json",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "--help missing flag {flag:?}:\n{stdout}"
+        );
+    }
+
+    assert!(
+        stdout.contains("# @bebou <key>: <value>"),
+        "--help missing D2 @bebou colon syntax"
+    );
+    assert!(
+        stdout.contains("%% @bebou <key>: <value>"),
+        "--help missing Mermaid @bebou colon syntax"
+    );
+    assert!(
+        stdout.contains("https://diagrams.bebou.app"),
+        "--help missing docs URL"
+    );
+
+    let ver = run_cli(&["--version"]);
+    assert!(
+        ver.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let ver_str = String::from_utf8(ver.stdout).expect("utf8 --version output");
+    let expected = format!("bebou-diagrams {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(ver_str.trim(), expected);
+}

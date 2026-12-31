@@ -895,3 +895,52 @@ agent_hub.worker_out -> agent_hub.worker_aux: audio
         report.collinear_overlaps
     );
 }
+
+/// A labeled edge whose vertical wire runs closely parallel outside a group's right
+/// dashed border must never place its inline pill straddling that group border stroke.
+#[test]
+fn inline_pill_never_straddles_crossed_group_border() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos panel.item_a: 0,0
+# @bebou pos panel.item_b: 0,140
+# @bebou pos outside_top: 170,-120
+# @bebou pos outside_bot: 170,220
+
+panel: Left Panel {
+  item_a: Alpha Card
+  item_b: Beta Card
+}
+
+outside_top: Source Hub
+outside_bot: Target Hub
+
+panel.item_a -> outside_top: route
+panel.item_b -> outside_bot: bridge
+outside_top -> outside_bot: builders
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert_eq!(
+        report.border_straddle_count, 0,
+        "expected 0 border-straddling pills, got {}",
+        report.border_straddle_count
+    );
+    assert_eq!(
+        report.detached_leader_count, 0,
+        "expected 0 detached leaders, got {}",
+        report.detached_leader_count
+    );
+    assert!(
+        report.inline_label_rate >= 1.0 - 1e-4,
+        "expected 100% inline labels, got {:.3}",
+        report.inline_label_rate
+    );
+    assert_eq!(
+        report.label_foreign_edge_overlap_count, 0,
+        "expected 0 label-over-foreign-edge overlaps, got {} ({:?})",
+        report.label_foreign_edge_overlap_count, report.label_overlap_edges
+    );
+}

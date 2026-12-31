@@ -263,6 +263,9 @@ pub fn solve_labels(
             for &gb in groups {
                 if gb.width() > 0.0 && border_rect.intersects(&gb) && rect_crosses_border(border_rect, gb) {
                     penalty_sum += border_pen;
+                    if prev_lp.is_none() && rect.intersects(&gb) && rect_crosses_border(rect, gb) {
+                        penalty_sum += 12_000.0;
+                    }
                 }
             }
             // Guard non-owner wires with an 8px+ halo (matching the CLI owner-ambiguity band)
@@ -435,6 +438,76 @@ pub fn solve_labels(
                         best_score = score;
                         best_pos = pt;
                         best_anchor = pt;
+                    }
+                }
+            }
+            // If the best inline candidate still straddles a group border, probe shifted
+            // inline fractions and wire-overlapping perpendicular nudges along the same
+            // straight segments so the pill clears the border while staying 100% inline.
+            let still_straddles = {
+                let br = Rect::from_center(best_pos.0, best_pos.1, lw, lh);
+                layout
+                    .group_boxes
+                    .iter()
+                    .any(|gb| gb.width() > 0.0 && br.intersects(gb) && rect_crosses_border(br, *gb))
+            };
+            if still_straddles {
+                const SHIFTED_FRACS: [f32; 14] = [
+                    0.04, 0.08, 0.14, 0.22, 0.28, 0.40, 0.46, 0.54, 0.60, 0.72, 0.78, 0.86, 0.92,
+                    0.96,
+                ];
+                let mut border_segs: Vec<(f32, (f32, f32), (f32, f32))> = edge
+                    .control_pts
+                    .windows(2)
+                    .filter_map(|w| {
+                        let dx = w[1].0 - w[0].0;
+                        let dy = w[1].1 - w[0].1;
+                        let len = dx.hypot(dy);
+                        let horiz = dy.abs() < 1.5;
+                        let req = if horiz { lw + 12.0 } else { lh + 12.0 };
+                        if len >= req { Some((len, w[0], w[1])) } else { None }
+                    })
+                    .collect();
+                border_segs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                for (len, a, b) in border_segs {
+                    let tx = (b.0 - a.0) / len;
+                    let ty = (b.1 - a.1) / len;
+                    let nx = -ty;
+                    let ny = tx;
+                    let horiz = (b.1 - a.1).abs() < 1.5;
+                    let off_max = if horiz {
+                        (lh * 0.5 - 3.0).max(0.0)
+                    } else {
+                        (lw * 0.5 - 4.0).max(0.0)
+                    };
+                    let off_mid = off_max * 0.6;
+                    let extra_offs: [f32; 5] = [0.0, off_max, -off_max, off_mid, -off_mid];
+                    for &frac in &SHIFTED_FRACS {
+                        let pt = (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac);
+                        let seg_corner_pen = if near_ortho_corner(pt, &edge.control_pts) {
+                            18.0
+                        } else {
+                            0.0
+                        };
+                        for &off in &extra_offs {
+                            if off != 0.0 && (frac != 0.54 && frac != 0.46 && frac != 0.28 && frac != 0.72) {
+                                continue;
+                            }
+                            let cx = pt.0 + nx * off;
+                            let cy = pt.1 + ny * off;
+                            let base_cost =
+                                (frac - 0.5).abs() * 12.0 + off.abs() * 1.1 + seg_corner_pen - 18.0;
+                            let (score, _) = if culled_ready {
+                                eval_candidate(cx, cy, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
+                            } else {
+                                eval_candidate(cx, cy, pt, base_cost, best_score, &cold_node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
+                            };
+                            if score < best_score {
+                                best_score = score;
+                                best_pos = (cx, cy);
+                                best_anchor = pt;
+                            }
+                        }
                     }
                 }
             }
@@ -639,6 +712,13 @@ pub fn solve_labels(
                             cost += 14_000.0;
                         }
                     }
+                    if layout
+                        .group_boxes
+                        .iter()
+                        .any(|gb| gb.width() > 0.0 && nr.intersects(gb) && rect_crosses_border(nr, *gb))
+                    {
+                        cost += 12_000.0;
+                    }
                     let wire_nr = nr.expand(2.5, 2.0);
                     if routed
                         .iter()
@@ -700,7 +780,19 @@ pub fn solve_labels(
                         .enumerate()
                         .any(|(oj, other)| oj != cur.edge_idx && other.bounds.intersects(&wire_cr) && edge_crosses_rect(other, wire_cr))
                 };
-                if clear_obs && clear_lbl && clear_wire {
+                let clear_border = prev_by_edge[cur.edge_idx].is_some() || {
+                    let cur_r = cur.rect();
+                    let cur_straddles = layout
+                        .group_boxes
+                        .iter()
+                        .any(|gb| gb.width() > 0.0 && cur_r.intersects(gb) && rect_crosses_border(cur_r, *gb));
+                    cur_straddles
+                        || !layout
+                            .group_boxes
+                            .iter()
+                            .any(|gb| gb.width() > 0.0 && cand_r.intersects(gb) && rect_crosses_border(cand_r, *gb))
+                };
+                if clear_obs && clear_lbl && clear_wire && clear_border {
                     active[idx].x = cand_x;
                     active[idx].y = cand_y;
                 }
@@ -886,6 +978,10 @@ fn find_free_pocket(
                     .iter()
                     .filter(|gb| gb.width() > 0.0 && border_r.intersects(gb) && rect_crosses_border(border_r, **gb))
                     .count() as f32;
+                let border_straddles = group_boxes
+                    .iter()
+                    .filter(|gb| gb.width() > 0.0 && r.intersects(gb) && rect_crosses_border(r, **gb))
+                    .count() as f32;
                 let wire_r = r.expand(2.5, 2.0);
                 let wire_hits = routed
                     .iter()
@@ -904,6 +1000,7 @@ fn find_free_pocket(
                     + rad * 0.35
                     + long_leader
                     + border_hits * 750.0
+                    + border_straddles * 12_000.0
                     + wire_hits * 12_000.0
                     + if lca_escape { 14_000.0 } else { 0.0 }
                     + if leader_hit { 30_000.0 } else { 0.0 }

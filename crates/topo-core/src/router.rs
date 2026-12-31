@@ -1439,6 +1439,28 @@ pub fn route_all_edges(
                 true,
             );
         }
+        smooth_ortho_micro_jogs(
+            &mut out,
+            &graph.edges,
+            &edge_sides,
+            &node_rects,
+            &padded_nodes,
+            &layout.group_boxes,
+            &layout.group_headers,
+            &mut mem.ortho_pts,
+            if rich_compound { 15.0 } else { 11.0 },
+        );
+        unweave_ortho_digons(
+            &mut out,
+            &graph.edges,
+            &edge_sides,
+            &node_rects,
+            &padded_nodes,
+            &layout.group_boxes,
+            &layout.group_headers,
+            &mut mem.ortho_pts,
+            if rich_compound { 15.0 } else { 11.0 },
+        );
         concentric_l_turn_swap_pass(
             &mut out,
             &graph.edges,
@@ -1797,7 +1819,10 @@ fn push_border_hugging_ortho_edges(
             }
             let Some(bc) = target_bdr else { continue };
             let mut best_shift: Option<((usize, i32, usize), (f32, f32), (f32, f32), Vec<(f32, f32)>)> = None;
-            for offset in [-22.0f32, 22.0, -18.0, 18.0, -28.0, 28.0, -34.0, 34.0, -15.0, 15.0, -40.0, 40.0] {
+            for offset in [
+                -22.0f32, 22.0, -18.0, 18.0, -28.0, 28.0, -34.0, 34.0, -15.0, 15.0, -40.0, 40.0,
+                -46.0, 46.0, -52.0, 52.0, -60.0, 60.0,
+            ] {
                 let new_c = bc + offset;
                 let mut trial = pts.clone();
                 let mut new_sp = start_ports[ei];
@@ -1920,6 +1945,364 @@ fn push_border_hugging_ortho_edges(
                 mem_pts[ei] = cand.control_pts.clone();
                 out[ei] = cand;
             }
+        }
+    }
+}
+
+/// Strictly monotonic pass eliminating remaining `< 22 px` interior micro-jogs by sliding
+/// one adjacent perpendicular interior segment outward so both flanking legs reach `>= 22 px`.
+#[allow(clippy::too_many_arguments)]
+fn smooth_ortho_micro_jogs(
+    out: &mut [RoutedEdge],
+    edges: &[crate::ir::EdgeIR],
+    edge_sides: &[(Side, Side, bool)],
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    mem_pts: &mut [Vec<(f32, f32)>],
+    collin_tol: f32,
+) {
+    let count_micro_jogs = |pts: &[(f32, f32)]| -> usize {
+        if pts.len() < 4 {
+            return 0;
+        }
+        pts[1..(pts.len() - 1)]
+            .windows(2)
+            .filter(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) < 22.0)
+            .count()
+    };
+    let hdr_guard: Vec<Rect> = group_headers
+        .iter()
+        .map(|h| if h.width() > 0.0 { h.expand(1.5, 1.5) } else { *h })
+        .collect();
+    for ei in 0..out.len() {
+        if !out[ei].is_ortho || out[ei].control_pts.len() < 5 {
+            continue;
+        }
+        let e = &edges[ei];
+        let (ss, ts, _) = edge_sides[ei];
+        let cur_jogs = count_micro_jogs(&out[ei].control_pts);
+        if cur_jogs == 0 {
+            continue;
+        }
+        let cur_cross = count_ortho_trial_crossings(ei, &out[ei].control_pts, out);
+        let cur_hug = ortho_path_border_hug_len(&out[ei].control_pts, group_boxes, 12.0);
+        let pts = out[ei].control_pts.clone();
+        let last_seg = pts.len() - 2;
+        let mut best: Option<(usize, usize, Vec<(f32, f32)>)> = None;
+
+        for si in 1..last_seg {
+            let a = pts[si];
+            let b = pts[si + 1];
+            let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+            if seg_len >= 22.0 {
+                continue;
+            }
+            let horiz = (a.1 - b.1).abs() < 1.5;
+            // Try sliding the preceding interior segment (`si - 1`) or following interior segment (`si + 1`).
+            for adj_si in [si - 1, si + 1] {
+                if adj_si == 0 || adj_si >= last_seg {
+                    continue;
+                }
+                let pa = pts[adj_si];
+                let pb = pts[adj_si + 1];
+                let base_c = if horiz { pa.1 } else { pa.0 };
+                let away_dir = if adj_si < si {
+                    if horiz { (a.1 - b.1).signum() } else { (a.0 - b.0).signum() }
+                } else {
+                    if horiz { (b.1 - a.1).signum() } else { (b.0 - a.0).signum() }
+                };
+                // Also try both directions so stair-steps widen the short leg cleanly.
+                let fixed_c = if adj_si < si {
+                    if horiz { b.1 } else { b.0 }
+                } else {
+                    if horiz { a.1 } else { a.0 }
+                };
+                let dir_from_fixed = (base_c - fixed_c).signum();
+                let dir = if dir_from_fixed != 0.0 { dir_from_fixed } else { away_dir };
+                if dir == 0.0 {
+                    continue;
+                }
+                for target_len in [23.0f32, 26.0, 30.0] {
+                    let new_c = fixed_c + dir * target_len;
+                    let _ = pb;
+                    let mut trial = pts.clone();
+                    if horiz {
+                        // `si` is horizontal so `adj_si` is vertical: shift x!
+                        let f_x = if adj_si < si { b.0 } else { a.0 };
+                        let cur_x = pa.0;
+                        let dx = (cur_x - f_x).signum();
+                        if dx == 0.0 {
+                            continue;
+                        }
+                        let nx = f_x + dx * target_len;
+                        trial[adj_si].0 = nx;
+                        trial[adj_si + 1].0 = nx;
+                    } else {
+                        // `si` is vertical so `adj_si` is horizontal: shift y!
+                        trial[adj_si].1 = new_c;
+                        trial[adj_si + 1].1 = new_c;
+                    }
+                    let trial = simplify_ortho(trial);
+                    if trial.len() > pts.len()
+                        || !has_no_hairpin(&trial)
+                        || (trial.len() >= 3 && !ortho_stubs_ok(&trial, ss, ts, 22.0))
+                        || !ortho_path_clear(&trial, e.from, e.to, ss, ts, node_rects, padded_nodes)
+                        || path_hits_any_rect(&trial, &hdr_guard)
+                        || ortho_trial_has_immovable_collinear_overlap(ei, &trial, out, collin_tol, true)
+                    {
+                        continue;
+                    }
+                    let n_jogs = count_micro_jogs(&trial);
+                    let n_cross = count_ortho_trial_crossings(ei, &trial, out);
+                    let n_hug = ortho_path_border_hug_len(&trial, group_boxes, 12.0);
+                    if n_jogs < cur_jogs && n_cross <= cur_cross && n_hug <= cur_hug + 1.0 {
+                        let key = (n_jogs, n_cross);
+                        if best.as_ref().map_or(true, |(bj, bc, _)| key < (*bj, *bc)) {
+                            best = Some((n_jogs, n_cross, trial));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, _, trial)) = best {
+            mem_pts[ei] = trial.clone();
+            out[ei] = finalize_ortho(ei, ss, ts, trial);
+        }
+    }
+}
+
+/// Strictly monotonic post-nudge interlocking L-corner digon breaker.
+/// Handles both:
+/// 1. Sliding one movable interior segment strictly past the partner's opposite-parallel segment.
+/// 2. Jointly swapping a pair of facing parallel interior segments inside a shared corridor.
+#[allow(clippy::too_many_arguments)]
+fn unweave_ortho_digons(
+    out: &mut [RoutedEdge],
+    edges: &[crate::ir::EdgeIR],
+    edge_sides: &[(Side, Side, bool)],
+    node_rects: &[Rect],
+    padded_nodes: &[Rect],
+    group_boxes: &[Rect],
+    group_headers: &[Rect],
+    mem_pts: &mut [Vec<(f32, f32)>],
+    collin_tol: f32,
+) {
+    let m = out.len();
+    let hdr_guard: Vec<Rect> = group_headers
+        .iter()
+        .map(|h| if h.width() > 0.0 { h.expand(1.5, 1.5) } else { *h })
+        .collect();
+    for _pass in 0..3 {
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..m {
+            if !out[i].is_ortho || edges[i].is_residual || edges[i].from == edges[i].to {
+                continue;
+            }
+            for j in (i + 1)..m {
+                if !out[j].is_ortho || edges[j].is_residual || edges[j].from == edges[j].to {
+                    continue;
+                }
+                if count_pair_ortho_crossings(&out[i].control_pts, &out[j].control_pts) >= 2 {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            break;
+        }
+        let mut fixed_any = false;
+        for (a, b) in pairs {
+            if count_pair_ortho_crossings(&out[a].control_pts, &out[b].control_pts) < 2 {
+                continue;
+            }
+            let (cur_dig, cur_tot) = count_ortho_digons_and_crossings(out);
+            let mut applied = false;
+
+            // Strategy 1: slide one movable interior segment of `target` just past a parallel segment of `other`.
+            for (target, other) in [(a, b), (b, a)] {
+                if applied || out[target].control_pts.len() < 4 {
+                    continue;
+                }
+                let et = &edges[target];
+                let (tss, tts, _) = edge_sides[target];
+                let t_pts = out[target].control_pts.clone();
+                let o_pts = out[other].control_pts.clone();
+                let old_hug = ortho_path_border_hug_len(&t_pts, group_boxes, 12.0);
+                let last_t = t_pts.len() - 2;
+                let mut best: Option<((usize, usize, usize), Vec<(f32, f32)>)> = None;
+
+                for si in 1..last_t {
+                    let p0 = t_pts[si];
+                    let p1 = t_pts[si + 1];
+                    let horiz = (p0.1 - p1.1).abs() < 1.5;
+                    let vert = (p0.0 - p1.0).abs() < 1.5;
+                    if !horiz && !vert {
+                        continue;
+                    }
+                    let cur_c = if horiz { p0.1 } else { p0.0 };
+                    for ow in o_pts.windows(2) {
+                        let o_horiz = (ow[0].1 - ow[1].1).abs() < 1.5;
+                        let o_vert = (ow[0].0 - ow[1].0).abs() < 1.5;
+                        if o_horiz != horiz || o_vert != vert {
+                            continue;
+                        }
+                        let oc = if horiz { ow[0].1 } else { ow[0].0 };
+                        // Candidate targets: just past `oc` on the opposite side of `cur_c`.
+                        let side_sign = if cur_c >= oc { -1.0f32 } else { 1.0f32 };
+                        for gap in [18.0f32, 22.0, 26.0, 32.0] {
+                            let nc = oc + side_sign * gap;
+                            let mut trial = t_pts.clone();
+                            if horiz {
+                                trial[si].1 = nc;
+                                trial[si + 1].1 = nc;
+                            } else {
+                                trial[si].0 = nc;
+                                trial[si + 1].0 = nc;
+                            }
+                            let trial = simplify_ortho(trial);
+                            if trial.len() > t_pts.len()
+                                || !has_no_hairpin(&trial)
+                                || (trial.len() >= 3 && !ortho_stubs_ok(&trial, tss, tts, 22.0))
+                                || !ortho_path_clear(&trial, et.from, et.to, tss, tts, node_rects, padded_nodes)
+                                || path_hits_any_rect(&trial, &hdr_guard)
+                                || ortho_trial_has_immovable_collinear_overlap(target, &trial, out, collin_tol, true)
+                            {
+                                continue;
+                            }
+                            let n_hug = ortho_path_border_hug_len(&trial, group_boxes, 12.0);
+                            if n_hug > old_hug + 1.0 {
+                                continue;
+                            }
+                            let old_e = std::mem::replace(&mut out[target], finalize_ortho(target, tss, tts, trial.clone()));
+                            let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                            out[target] = old_e;
+                            if ndig < cur_dig && ntot <= cur_tot {
+                                let key = (ndig, ntot, trial.len());
+                                if best.as_ref().map_or(true, |(bk, _)| key < *bk) {
+                                    best = Some((key, trial));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((_, trial)) = best {
+                    mem_pts[target] = trial.clone();
+                    out[target] = finalize_ortho(target, tss, tts, trial);
+                    applied = true;
+                    fixed_any = true;
+                }
+            }
+
+            // Strategy 2: jointly swap two facing parallel interior segments `(si_a, si_b)`
+            // within the corridor spanned by `[min(ca, cb), max(ca, cb)]`.
+            if !applied && out[a].control_pts.len() >= 4 && out[b].control_pts.len() >= 4 {
+                let ea = &edges[a];
+                let eb = &edges[b];
+                let (ass, ats, _) = edge_sides[a];
+                let (bss, bts, _) = edge_sides[b];
+                let a_pts = out[a].control_pts.clone();
+                let b_pts = out[b].control_pts.clone();
+                let old_hug = ortho_path_border_hug_len(&a_pts, group_boxes, 12.0)
+                    + ortho_path_border_hug_len(&b_pts, group_boxes, 12.0);
+                let last_a = a_pts.len() - 2;
+                let last_b = b_pts.len() - 2;
+                let mut best_pair: Option<((usize, usize), Vec<(f32, f32)>, Vec<(f32, f32)>)> = None;
+
+                for ia in 1..last_a {
+                    let pa0 = a_pts[ia];
+                    let pa1 = a_pts[ia + 1];
+                    let ah = (pa0.1 - pa1.1).abs() < 1.5;
+                    let av = (pa0.0 - pa1.0).abs() < 1.5;
+                    if !ah && !av {
+                        continue;
+                    }
+                    let ca = if ah { pa0.1 } else { pa0.0 };
+                    for ib in 1..last_b {
+                        let pb0 = b_pts[ib];
+                        let pb1 = b_pts[ib + 1];
+                        let bh = (pb0.1 - pb1.1).abs() < 1.5;
+                        let bv = (pb0.0 - pb1.0).abs() < 1.5;
+                        if ah != bh || av != bv {
+                            continue;
+                        }
+                        let cb = if ah { pb0.1 } else { pb0.0 };
+                        let span = (ca - cb).abs();
+                        if span < 30.0 || span > 260.0 {
+                            continue;
+                        }
+                        let lo = ca.min(cb);
+                        let hi = ca.max(cb);
+                        let mid = (lo + hi) * 0.5;
+                        let sa_new_sign = if ca > cb { -1.0f32 } else { 1.0f32 };
+                        for half_sep in [10.0f32, 12.0, 14.0, 18.0] {
+                            let nca = mid + sa_new_sign * half_sep;
+                            let ncb = mid - sa_new_sign * half_sep;
+                            if nca < lo - 4.0 || nca > hi + 4.0 || ncb < lo - 4.0 || ncb > hi + 4.0 {
+                                continue;
+                            }
+                            let mut ta = a_pts.clone();
+                            let mut tb = b_pts.clone();
+                            if ah {
+                                ta[ia].1 = nca;
+                                ta[ia + 1].1 = nca;
+                                tb[ib].1 = ncb;
+                                tb[ib + 1].1 = ncb;
+                            } else {
+                                ta[ia].0 = nca;
+                                ta[ia + 1].0 = nca;
+                                tb[ib].0 = ncb;
+                                tb[ib + 1].0 = ncb;
+                            }
+                            let ta = simplify_ortho(ta);
+                            let tb = simplify_ortho(tb);
+                            if ta.len() > a_pts.len()
+                                || tb.len() > b_pts.len()
+                                || !has_no_hairpin(&ta)
+                                || !has_no_hairpin(&tb)
+                                || (ta.len() >= 3 && !ortho_stubs_ok(&ta, ass, ats, 22.0))
+                                || (tb.len() >= 3 && !ortho_stubs_ok(&tb, bss, bts, 22.0))
+                                || !ortho_path_clear(&ta, ea.from, ea.to, ass, ats, node_rects, padded_nodes)
+                                || !ortho_path_clear(&tb, eb.from, eb.to, bss, bts, node_rects, padded_nodes)
+                                || path_hits_any_rect(&ta, &hdr_guard)
+                                || path_hits_any_rect(&tb, &hdr_guard)
+                                || collin_excl_pair(a, b, &ta, out, collin_tol)
+                                || collin_excl_pair(a, b, &tb, out, collin_tol)
+                                || two_ortho_collinear(&ta, &tb, collin_tol)
+                            {
+                                continue;
+                            }
+                            let n_hug = ortho_path_border_hug_len(&ta, group_boxes, 12.0)
+                                + ortho_path_border_hug_len(&tb, group_boxes, 12.0);
+                            if n_hug > old_hug + 1.0 {
+                                continue;
+                            }
+                            let old_a = std::mem::replace(&mut out[a], finalize_ortho(a, ass, ats, ta.clone()));
+                            let old_b = std::mem::replace(&mut out[b], finalize_ortho(b, bss, bts, tb.clone()));
+                            let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                            out[a] = old_a;
+                            out[b] = old_b;
+                            if ndig < cur_dig && ntot <= cur_tot {
+                                let key = (ndig, ntot);
+                                if best_pair.as_ref().map_or(true, |(bk, _, _)| key < *bk) {
+                                    best_pair = Some((key, ta, tb));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((_, ta, tb)) = best_pair {
+                    mem_pts[a] = ta.clone();
+                    mem_pts[b] = tb.clone();
+                    out[a] = finalize_ortho(a, ass, ats, ta);
+                    out[b] = finalize_ortho(b, bss, bts, tb);
+                    fixed_any = true;
+                }
+            }
+        }
+        if !fixed_any {
+            break;
         }
     }
 }

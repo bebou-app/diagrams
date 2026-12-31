@@ -43,74 +43,123 @@ enum DetailArg {
     Macro,
 }
 
+const AFTER_HELP: &str = "\
+EXAMPLES:
+  # Vector SVG, auto-bounds PNG (2x), and PDF (3x)
+  bebou-diagrams arch.d2 --out arch.svg
+  bebou-diagrams arch.d2 --out arch.png
+  bebou-diagrams arch.d2 --out arch.pdf --size 1600x900
+
+  # 60 fps MP4, all-intra seeking, and multi-stage progressive reveal
+  bebou-diagrams arch.d2 --out arch.mp4 --size 1920x1080 --duration 8 --fps 60
+  bebou-diagrams arch.d2 --out arch.mp4 --all-intra --encoder x264
+  bebou-diagrams --stages timeline.json --out reveal.mp4 --size 1920x1080
+
+  # Executive macro summary and focus spotlight
+  bebou-diagrams arch.d2 --out macro.svg --detail macro --focus api
+
+  # Declutter dense diagrams
+  bebou-diagrams arch.d2 --out clean.svg --minimal-cards --collapse-labels
+
+  # Inspect layout metrics & Cognitive Load Index as JSON
+  bebou-diagrams arch.d2 --out arch.svg --metrics-json
+
+  # Print a shareable web studio deep link (no output file required)
+  bebou-diagrams arch.d2 --print-url --theme darkops
+
+INLINE TAGS & DOCS:
+  Configure diagrams inline via `# @bebou <key>: <value>` (D2) or
+  `%% @bebou <key>: <value>` (Mermaid): theme, card, preset, flow, routing,
+  legend, labels, grid, sketch, pos.
+
+  Live studio & docs: https://diagrams.bebou.app
+  CLI reference:      https://github.com/bebou-app/diagrams#cli";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "bebou-diagrams",
-    about = "Standalone pure-Rust CLI renderer for Bebou Diagrams (SVG, PNG, PDF, deterministic 60fps MP4, & deep-link URLs)."
+    version,
+    about = "Standalone pure-Rust renderer for Bebou Diagrams (SVG, PNG, PDF, 60 fps MP4, & deep links).",
+    long_about = "Standalone pure-Rust CLI renderer for D2 (.d2) and Mermaid (.mmd) diagrams.\nExports vector SVG, auto-bounds PNG and PDF, deterministic 60 fps H.264 MP4 (via ffmpeg), layout and cognitive-load JSON metrics, and shareable https://diagrams.bebou.app deep links.",
+    after_help = AFTER_HELP
 )]
 struct Cli {
-    /// Input diagram file (.d2 or .mmd). Optional when --stages is provided.
+    /// Input diagram file (.d2 or .mmd); optional when --stages is provided
     input: Option<PathBuf>,
 
     /// Output path (.svg, .png, .pdf, or .mp4)
-    #[arg(long)]
+    #[arg(long, value_name = "PATH", help_heading = "Input & Output")]
     out: Option<PathBuf>,
 
-    /// Viewport/video dimensions WxH (default: 1600x900; auto-bounds for PNG/PDF when omitted)
-    #[arg(long)]
+    /// Viewport/video dimensions WxH (auto-bounds for PNG/PDF when omitted; default 1600x900 for MP4)
+    #[arg(long, value_name = "WxH", help_heading = "Input & Output")]
     size: Option<String>,
 
     /// Resolution scale factor (default: 2.0 for PNG, 3.0 for PDF, 1.0 for MP4)
-    #[arg(long)]
+    #[arg(long, value_name = "FACTOR", help_heading = "Input & Output")]
     scale: Option<f32>,
 
-    /// Video frame rate for MP4 (default: 60)
-    #[arg(long, default_value_t = 60.0)]
-    fps: f64,
-
-    /// Video duration in seconds for single-diagram MP4 (default: 8)
-    #[arg(long, default_value_t = 8.0)]
-    duration: f64,
-
-    /// Encode all-intra H.264 (-g 1) for instant frame-accurate bebou-motion VideoPlate seeking
-    #[arg(long)]
-    all_intra: bool,
-
-    /// H.264 encoder for MP4 output
-    #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
-    encoder: EncoderArg,
-
-    /// Theme fallback when no @bebou theme tag is present (swiss, bento, blueprint, paper, darkops)
-    #[arg(long)]
+    /// Theme fallback when no @bebou theme tag is set [swiss, bento, blueprint, paper, darkops]
+    #[arg(long, value_name = "NAME", help_heading = "Input & Output")]
     theme: Option<String>,
 
-    /// Multi-stage progressive reveal timeline JSON file
-    #[arg(long)]
-    stages: Option<PathBuf>,
-
-    /// Print https://diagrams.bebou.app/#d2=... share link
-    #[arg(long)]
-    print_url: bool,
-
-    /// Print JSON render/layout metrics summary
-    #[arg(long)]
-    metrics_json: bool,
-
-    /// Hide redundant generic card subtitles (keeps titles, custom stereotypes, and UML class members)
-    #[arg(long)]
+    /// Hide redundant generic card subtitles (keeps titles, stereotypes, and UML class members)
+    #[arg(long, help_heading = "Layout & Visual Declutter")]
     minimal_cards: bool,
 
-    /// Consolidate repeated identical sibling fan-in edge labels (>= 3 edges to same target) into one badge
-    #[arg(long)]
+    /// Collapse repeated identical sibling fan-in edge labels (>= 3 edges to same target)
+    #[arg(long, help_heading = "Layout & Visual Declutter")]
     collapse_labels: bool,
 
-    /// Highlight matching class name or group ID/label substring; dim everything else to 0.15 opacity
-    #[arg(long, value_name = "CLASS_OR_GROUP")]
+    /// Spotlight matching class name or group ID/label substring; dim others to 0.15 opacity
+    #[arg(
+        long,
+        value_name = "CLASS_OR_GROUP",
+        help_heading = "Layout & Visual Declutter"
+    )]
     focus: Option<String>,
 
     /// Diagram detail level (full or C4/executive macro summary)
-    #[arg(long, value_enum, default_value_t = DetailArg::Full)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = DetailArg::Full,
+        help_heading = "Layout & Visual Declutter"
+    )]
     detail: DetailArg,
+
+    /// Video frame rate for MP4 output
+    #[arg(long, default_value_t = 60.0, help_heading = "Video & Motion (MP4)")]
+    fps: f64,
+
+    /// Video duration in seconds for single-diagram MP4 output
+    #[arg(long, default_value_t = 8.0, help_heading = "Video & Motion (MP4)")]
+    duration: f64,
+
+    /// Encode all-intra H.264 (-g 1) for instant frame-accurate video seeking
+    #[arg(long, help_heading = "Video & Motion (MP4)")]
+    all_intra: bool,
+
+    /// H.264 encoder for MP4 output
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = EncoderArg::Auto,
+        help_heading = "Video & Motion (MP4)"
+    )]
+    encoder: EncoderArg,
+
+    /// Multi-stage progressive reveal timeline JSON file
+    #[arg(long, value_name = "FILE", help_heading = "Video & Motion (MP4)")]
+    stages: Option<PathBuf>,
+
+    /// Print https://diagrams.bebou.app/#d2=... share link
+    #[arg(long, help_heading = "Inspection & Sharing")]
+    print_url: bool,
+
+    /// Print JSON render, layout, and Cognitive Load Index metrics
+    #[arg(long, help_heading = "Inspection & Sharing")]
+    metrics_json: bool,
 }
 
 #[derive(Debug, Serialize)]
