@@ -510,3 +510,63 @@ src_node -> dst_b: path b
         report.min_parallel_gap_px
     );
 }
+
+/// Converging hub cross-corner arrival swap: when 4+ edges converge onto a hub whose
+/// top face reaches `face_cap = 4`, an edge directly above must swap anchors across the
+/// `Left <-> Top` corner with a leftmost incoming edge instead of crossing underneath it.
+#[test]
+fn converging_hub_swaps_cross_corner_arrival_anchors_to_eliminate_crossings() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos upper.src_left: -260,0
+# @bebou pos upper.src_mid: -80,0
+# @bebou pos upper.src_right: 110,0
+# @bebou pos upper.src_far1: 360,-20
+# @bebou pos upper.src_far2: 360,120
+# @bebou pos target_hub: 110,280
+
+upper: Upstream {
+  src_left: Left Source
+  src_mid: Middle Source
+  src_right: Direct Source
+  src_far1: Far Top Source
+  src_far2: Far Side Source
+}
+
+target_hub: Central Hub
+
+upper.src_left -> target_hub: feed a
+upper.src_mid -> target_hub: feed b
+upper.src_right -> target_hub: feed c
+upper.src_far1 -> target_hub: feed d
+upper.src_far2 -> target_hub: feed e
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (graph, _, routed, _) = eng.inspect();
+    let direct_ei = graph
+        .edges
+        .iter()
+        .position(|e| graph.leaves[e.from].id == "upper.src_right" && graph.leaves[e.to].id == "target_hub")
+        .unwrap();
+    let direct_e = &routed[direct_ei];
+
+    assert_eq!(
+        report.raw_crossings, 0,
+        "expected 0 crossings on converging hub after cross-corner anchor swap, got {} (port_inv={}, pts={:?})",
+        report.raw_crossings, report.port_order_inversions, direct_e.control_pts
+    );
+    assert_eq!(
+        direct_e.t_side, Side::Top,
+        "expected directly-above edge to arrive on Top face, got {:?} (pts={:?})",
+        direct_e.t_side, direct_e.control_pts
+    );
+    assert!(
+        direct_e.control_pts.len().saturating_sub(2) <= 1,
+        "expected <= 1 bend on directly-above edge, got pts={:?}",
+        direct_e.control_pts
+    );
+    assert_eq!(report.own_box_wrap_count, 0);
+    assert_eq!(report.short_stub_count, 0);
+}

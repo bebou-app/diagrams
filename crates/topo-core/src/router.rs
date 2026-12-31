@@ -3145,6 +3145,305 @@ fn untangle_node_ports_and_digons(
             break;
         }
     }
+
+    // Pass 2d: Cross-corner & re-routed pairwise perimeter port swap — swaps `(side, port)`
+    // between two incident edges on a shared node (keeping BOTH face loads identical so hubs at
+    // `face_cap` stay balanced!) and re-routes both edges monotonically via A*. Resolves corner
+    // crossings (e.g. a directly-above edge forced onto `Left` crossing two leftmost edges landing
+    // on `Top`) as well as same-face crossing pairs (`16:9 x 9:16`) that simple stub shifts miss.
+    let sides_adjacent_or_same = |a: Side, b: Side| -> bool {
+        if a == b {
+            return true;
+        }
+        matches!(
+            (a, b),
+            (Side::Top, Side::Left)
+                | (Side::Left, Side::Top)
+                | (Side::Top, Side::Right)
+                | (Side::Right, Side::Top)
+                | (Side::Bottom, Side::Left)
+                | (Side::Left, Side::Bottom)
+                | (Side::Bottom, Side::Right)
+                | (Side::Right, Side::Bottom)
+        )
+    };
+    let cw_perim_pos = |r: Rect, side: Side, pt: (f32, f32)| -> f32 {
+        let rw = r.width().max(1.0);
+        let rh = r.height().max(1.0);
+        match side {
+            Side::Top => (pt.0 - r.min_x).clamp(0.0, rw),
+            Side::Right => rw + (pt.1 - r.min_y).clamp(0.0, rh),
+            Side::Bottom => rw + rh + (r.max_x - pt.0).clamp(0.0, rw),
+            Side::Left => 2.0 * rw + rh + (r.max_y - pt.1).clamp(0.0, rh),
+        }
+    };
+    let cw_bearing = |own: Rect, other: Rect| -> f32 {
+        let base = (-own.height() * 0.5).atan2(-own.width() * 0.5);
+        let ang = (other.cy() - own.cy()).atan2(other.cx() - own.cx());
+        let mut cw = ang - base;
+        while cw < 0.0 {
+            cw += std::f32::consts::TAU;
+        }
+        while cw >= std::f32::consts::TAU {
+            cw -= std::f32::consts::TAU;
+        }
+        cw
+    };
+    let two_ortho_collinear = |p1: &[(f32, f32)], p2: &[(f32, f32)], tol: f32| -> bool {
+        for wa in p1.windows(2) {
+            let ah = (wa[0].1 - wa[1].1).abs() < 1.5;
+            let (ax0, ax1) = (wa[0].0.min(wa[1].0), wa[0].0.max(wa[1].0));
+            let (ay0, ay1) = (wa[0].1.min(wa[1].1), wa[0].1.max(wa[1].1));
+            for wb in p2.windows(2) {
+                let bh = (wb[0].1 - wb[1].1).abs() < 1.5;
+                if ah != bh {
+                    continue;
+                }
+                if ah {
+                    if (wa[0].1 - wb[0].1).abs() < tol
+                        && ax0 < wb[0].0.max(wb[1].0) - 4.0
+                        && ax1 > wb[0].0.min(wb[1].0) + 4.0
+                    {
+                        return true;
+                    }
+                } else if (wa[0].0 - wb[0].0).abs() < tol
+                    && ay0 < wb[0].1.max(wb[1].1) - 4.0
+                    && ay1 > wb[0].1.min(wb[1].1) + 4.0
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let collin_excl_pair = |skip_a: usize, skip_b: usize, trial: &[(f32, f32)], out_slice: &[RoutedEdge], tol: f32| -> bool {
+        for (oei, r) in out_slice.iter().enumerate() {
+            if oei == skip_a || oei == skip_b || !r.is_ortho || r.control_pts.len() < 2 {
+                continue;
+            }
+            if two_ortho_collinear(trial, &r.control_pts, tol) {
+                return true;
+            }
+        }
+        false
+    };
+
+    for _ in 0..3 {
+        let mut any_swapped = false;
+        for ni in 0..n {
+            let r_own = node_rects[ni];
+            let perim = 2.0 * (r_own.width().max(1.0) + r_own.height().max(1.0));
+            let mut inc: Vec<(usize, bool, Side, (f32, f32))> = Vec::new();
+            for (ei, e) in edges.iter().enumerate() {
+                if !out[ei].is_ortho || e.is_residual || e.from == e.to || out[ei].control_pts.len() < 2 {
+                    continue;
+                }
+                let (ss, ts, _) = edge_sides[ei];
+                if e.from == ni {
+                    inc.push((ei, true, ss, start_ports[ei]));
+                } else if e.to == ni {
+                    inc.push((ei, false, ts, end_ports[ei]));
+                }
+            }
+            if inc.len() < 2 {
+                continue;
+            }
+            for ai in 0..inc.len() {
+                for bi in (ai + 1)..inc.len() {
+                    let (a, a_src, side_a, port_a) = inc[ai];
+                    let (b, b_src, side_b, port_b) = inc[bi];
+                    if side_a != side_b && (!allow_free_anchor_opt || !sides_adjacent_or_same(side_a, side_b)) {
+                        continue;
+                    }
+                    if side_a == side_b && (port_a.0 - port_b.0).abs() + (port_a.1 - port_b.1).abs() < 4.0 {
+                        continue;
+                    }
+                    let pair_cross = count_pair_ortho_crossings(&out[a].control_pts, &out[b].control_pts);
+                    let mut should_try = pair_cross >= 1;
+                    if !should_try {
+                        let ca = count_ortho_trial_crossings(a, &out[a].control_pts, out);
+                        let cb = count_ortho_trial_crossings(b, &out[b].control_pts, out);
+                        if ca >= 1 || cb >= 1 {
+                            let ea_other = if a_src { edges[a].to } else { edges[a].from };
+                            let eb_other = if b_src { edges[b].to } else { edges[b].from };
+                            let pa_pos = cw_perim_pos(r_own, side_a, port_a);
+                            let pb_pos = cw_perim_pos(r_own, side_b, port_b);
+                            let ba = cw_bearing(r_own, node_rects[ea_other]);
+                            let bb = cw_bearing(r_own, node_rects[eb_other]);
+                            // Order along the shorter perimeter arc vs clockwise bearing delta.
+                            let (p_first, b_first, p_second, b_second) = if pa_pos < pb_pos {
+                                if pb_pos - pa_pos <= perim * 0.5 {
+                                    (pa_pos, ba, pb_pos, bb)
+                                } else {
+                                    (pb_pos, bb, pa_pos, ba)
+                                }
+                            } else if pa_pos - pb_pos <= perim * 0.5 {
+                                (pb_pos, bb, pa_pos, ba)
+                            } else {
+                                (pa_pos, ba, pb_pos, bb)
+                            };
+                            let _ = (p_first, p_second);
+                            let mut cw_delta = b_second - b_first;
+                            if cw_delta < -std::f32::consts::PI {
+                                cw_delta += std::f32::consts::TAU;
+                            } else if cw_delta > std::f32::consts::PI {
+                                cw_delta -= std::f32::consts::TAU;
+                            }
+                            if cw_delta < -0.05 {
+                                should_try = true;
+                            }
+                        }
+                    }
+                    if !should_try {
+                        continue;
+                    }
+
+                    let ea = &edges[a];
+                    let eb = &edges[b];
+                    let (ea_ss, ea_ts, ea_res) = edge_sides[a];
+                    let (eb_ss, eb_ts, eb_res) = edge_sides[b];
+                    let (cur_dig, cur_tot) = count_ortho_digons_and_crossings(out);
+                    let cur_for = count_foreign_hits(&out[a].control_pts, ea) + count_foreign_hits(&out[b].control_pts, eb);
+                    let cur_uturns = crate::cognitive::count_ortho_u_turns(&out[a].control_pts)
+                        + crate::cognitive::count_ortho_u_turns(&out[b].control_pts);
+                    let cur_bends = out[a].control_pts.len().saturating_sub(2)
+                        + out[b].control_pts.len().saturating_sub(2);
+                    let cur_len = out[a].total_len + out[b].total_len;
+
+                    let mut other_segs: Vec<SegRecord> = Vec::with_capacity(m * 4);
+                    for (oei, r) in out.iter().enumerate() {
+                        if oei != a && oei != b {
+                            record_segments(oei, &r.control_pts, &mut other_segs);
+                        }
+                    }
+
+                    let (new_a_ss, new_a_ts, new_a_sp, new_a_tp) = if a_src {
+                        (side_b, ea_ts, port_b, end_ports[a])
+                    } else {
+                        (ea_ss, side_b, start_ports[a], port_b)
+                    };
+                    let (new_b_ss, new_b_ts, new_b_sp, new_b_tp) = if b_src {
+                        (side_a, eb_ts, port_a, end_ports[b])
+                    } else {
+                        (eb_ss, side_a, start_ports[b], port_a)
+                    };
+
+                    let foreign_a = build_foreign(ea);
+                    let (cand_a, _) = route_orthogonal_edge(
+                        a,
+                        ea.from,
+                        ea.to,
+                        new_a_sp,
+                        new_a_tp,
+                        new_a_ss,
+                        new_a_ts,
+                        22.0,
+                        22.0,
+                        ea_res,
+                        0,
+                        node_rects,
+                        padded_nodes,
+                        padded_nodes,
+                        astar_tight_nodes,
+                        group_boxes,
+                        &foreign_a,
+                        group_headers,
+                        group_headers,
+                        global_bounds,
+                        &mut other_segs,
+                        &[],
+                        1250.0,
+                        true,
+                    );
+                    if !has_no_hairpin(&cand_a.control_pts)
+                        || (cand_a.control_pts.len() >= 3 && !ortho_stubs_ok(&cand_a.control_pts, new_a_ss, new_a_ts, 22.0))
+                        || !ortho_path_clear(&cand_a.control_pts, ea.from, ea.to, new_a_ss, new_a_ts, node_rects, astar_tight_nodes)
+                        || path_hits_any_rect(&cand_a.control_pts, group_headers)
+                        || collin_excl_pair(a, b, &cand_a.control_pts, out, 4.0)
+                    {
+                        continue;
+                    }
+
+                    let foreign_b = build_foreign(eb);
+                    let (cand_b, _) = route_orthogonal_edge(
+                        b,
+                        eb.from,
+                        eb.to,
+                        new_b_sp,
+                        new_b_tp,
+                        new_b_ss,
+                        new_b_ts,
+                        22.0,
+                        22.0,
+                        eb_res,
+                        0,
+                        node_rects,
+                        padded_nodes,
+                        padded_nodes,
+                        astar_tight_nodes,
+                        group_boxes,
+                        &foreign_b,
+                        group_headers,
+                        group_headers,
+                        global_bounds,
+                        &mut other_segs,
+                        &[],
+                        1250.0,
+                        true,
+                    );
+                    if !has_no_hairpin(&cand_b.control_pts)
+                        || (cand_b.control_pts.len() >= 3 && !ortho_stubs_ok(&cand_b.control_pts, new_b_ss, new_b_ts, 22.0))
+                        || !ortho_path_clear(&cand_b.control_pts, eb.from, eb.to, new_b_ss, new_b_ts, node_rects, astar_tight_nodes)
+                        || path_hits_any_rect(&cand_b.control_pts, group_headers)
+                        || collin_excl_pair(a, b, &cand_b.control_pts, out, 4.0)
+                        || two_ortho_collinear(&cand_a.control_pts, &cand_b.control_pts, 4.0)
+                    {
+                        continue;
+                    }
+
+                    let new_for = count_foreign_hits(&cand_a.control_pts, ea) + count_foreign_hits(&cand_b.control_pts, eb);
+                    let new_uturns = crate::cognitive::count_ortho_u_turns(&cand_a.control_pts)
+                        + crate::cognitive::count_ortho_u_turns(&cand_b.control_pts);
+                    let new_bends = cand_a.control_pts.len().saturating_sub(2)
+                        + cand_b.control_pts.len().saturating_sub(2);
+                    let new_len = cand_a.total_len + cand_b.total_len;
+
+                    let old_a = std::mem::replace(&mut out[a], cand_a);
+                    let old_b = std::mem::replace(&mut out[b], cand_b);
+                    let (ndig, ntot) = count_ortho_digons_and_crossings(out);
+                    let non_worse = ndig <= cur_dig && ntot <= cur_tot && new_for <= cur_for;
+                    let strictly_better = (ndig, ntot, new_for, new_uturns, new_bends)
+                        < (cur_dig, cur_tot, cur_for, cur_uturns, cur_bends)
+                        || ((ndig, ntot, new_for, new_uturns, new_bends)
+                            == (cur_dig, cur_tot, cur_for, cur_uturns, cur_bends)
+                            && new_len + 24.0 < cur_len);
+                    if non_worse && strictly_better {
+                        edge_sides[a] = (new_a_ss, new_a_ts, ea_res);
+                        edge_sides[b] = (new_b_ss, new_b_ts, eb_res);
+                        start_ports[a] = new_a_sp;
+                        end_ports[a] = new_a_tp;
+                        start_ports[b] = new_b_sp;
+                        end_ports[b] = new_b_tp;
+                        mem_pts[a] = out[a].control_pts.clone();
+                        mem_pts[b] = out[b].control_pts.clone();
+                        mem_sides[a] = Some((new_a_ss, new_a_ts));
+                        mem_sides[b] = Some((new_b_ss, new_b_ts));
+                        inc[ai].2 = side_b;
+                        inc[ai].3 = port_b;
+                        inc[bi].2 = side_a;
+                        inc[bi].3 = port_a;
+                        any_swapped = true;
+                    } else {
+                        out[a] = old_a;
+                        out[b] = old_b;
+                    }
+                }
+            }
+        }
+        if !any_swapped {
+            break;
+        }
+    }
 }
 
 /// Stabilize index order with a hysteresis band around previous ordering so tied/close keys never flip.

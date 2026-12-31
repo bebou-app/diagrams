@@ -448,9 +448,9 @@ impl LayoutState {
         let grp = &graph.groups[gi];
         let (pad_x, pad_top, pad_bottom) = if self.nested_compound {
             if grp.depth == 0 {
-                (40.0f32, 64.0f32, 38.0f32)
+                (40.0f32, 80.0f32, 38.0f32)
             } else {
-                (30.0f32, 54.0f32, 32.0f32)
+                (30.0f32, 74.0f32, 32.0f32)
             }
         } else if grp.shape == NodeShape::Deployment {
             (28.0f32, 54.0f32, 26.0f32)
@@ -539,7 +539,7 @@ impl LayoutState {
                 min_x + 8.0,
                 min_y - 12.0,
                 (min_x + 16.0 + title_w).min(max_x - 4.0),
-                min_y + 30.0,
+                min_y + 34.0,
             )
         } else if self.nested_compound {
             // Depth-1+ subgroup header leaves a generous clear routing lane above child cards
