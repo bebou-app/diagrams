@@ -39,6 +39,8 @@ pub struct LayoutState {
     node_degree: Vec<u16>,
     base_zone_gap: f32,
     label_sizes: Vec<(f32, f32)>,
+    labeled_edge_meta: Vec<(usize, usize, usize, bool)>,
+    labeled_pair_gaps: HashMap<(usize, usize), (f32, f32)>,
     group_inner_gaps: Vec<f32>,
     root_corridor_gap: f32,
     pub group_boxes: Vec<Rect>,
@@ -78,6 +80,8 @@ impl LayoutState {
             node_degree: Vec::new(),
             base_zone_gap: 64.0,
             label_sizes: Vec::new(),
+            labeled_edge_meta: Vec::new(),
+            labeled_pair_gaps: HashMap::new(),
             group_inner_gaps: Vec::new(),
             root_corridor_gap: 64.0,
             group_boxes: Vec::new(),
@@ -200,6 +204,22 @@ impl LayoutState {
             Vec::new()
         };
 
+        let labeled_edge_meta: Vec<(usize, usize, usize, bool)> = graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(ei, e)| {
+                if e.from != e.to
+                    && !e.label.is_empty()
+                    && graph.leaves[e.from].parent.is_some()
+                    && graph.leaves[e.from].parent == graph.leaves[e.to].parent
+                {
+                    Some((ei, e.from, e.to, e.bidirectional))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut st = Self {
             x,
             y,
@@ -218,6 +238,8 @@ impl LayoutState {
             node_degree,
             base_zone_gap: cfg.zone_gap,
             label_sizes: empty_labels,
+            labeled_edge_meta,
+            labeled_pair_gaps: HashMap::new(),
             group_inner_gaps,
             root_corridor_gap,
             group_boxes: vec![Rect::new(0.0, 0.0, 0.0, 0.0); g],
@@ -308,6 +330,19 @@ impl LayoutState {
     pub fn set_label_sizes(&mut self, sizes: &[(f32, f32)]) {
         self.label_sizes.clear();
         self.label_sizes.extend_from_slice(sizes);
+        self.labeled_pair_gaps.clear();
+        for &(ei, u, v, is_bidir) in &self.labeled_edge_meta {
+            let Some(&(lw, lh)) = sizes.get(ei) else { continue };
+            if lw <= 4.0 || lh <= 4.0 {
+                continue;
+            }
+            let gap_x = (lw + if is_bidir { 48.0 } else { 38.0 }).max(88.0);
+            let gap_y = (lh + if is_bidir { 44.0 } else { 36.0 }).max(62.0);
+            let key = (u.min(v), u.max(v));
+            let entry = self.labeled_pair_gaps.entry(key).or_insert((0.0, 0.0));
+            entry.0 = entry.0.max(gap_x);
+            entry.1 = entry.1.max(gap_y);
+        }
     }
 
     pub fn set_node_sizes(&mut self, graph: &GraphIR, widths: &[f32], heights: &[f32]) {
@@ -650,9 +685,22 @@ impl LayoutState {
             };
             let mut ideal = cfg.spring_len * if same_group { 0.84 } else { 1.36 } + label_bonus;
             if self.nested_compound && same_group {
-                let floor_x = (self.w[u] + self.w[v]) * 0.5 + 64.0;
-                let floor_y = (self.h[u] + self.h[v]) * 0.5 + 62.0;
-                ideal = ideal.max(floor_x.min(floor_y) + label_bonus * 0.5);
+                let (pgx, pgy) = if !self.labeled_pair_gaps.is_empty() {
+                    self.labeled_pair_gaps
+                        .get(&(u.min(v), u.max(v)))
+                        .copied()
+                        .unwrap_or((64.0, 58.0))
+                } else {
+                    (64.0, 58.0)
+                };
+                let is_horiz = dx.abs() * (self.h[u] + self.h[v]).max(1.0)
+                    >= dy.abs() * (self.w[u] + self.w[v]).max(1.0);
+                let floor = if is_horiz {
+                    (self.w[u] + self.w[v]) * 0.5 + pgx.max(64.0)
+                } else {
+                    (self.h[u] + self.h[v]) * 0.5 + pgy.max(58.0)
+                };
+                ideal = ideal.max(floor);
             }
             let stiffness = if e.is_residual {
                 0.026
@@ -966,7 +1014,16 @@ impl LayoutState {
         } else {
             (42.0f32, 34.0f32, 0.0f32, 0.0f32)
         };
-        let max_half_w = self.w.iter().copied().fold(0.0f32, f32::max) * 0.5 + hub_bonus_x;
+        let extra_pair_x = if self.nested_compound {
+            self.labeled_pair_gaps
+                .values()
+                .map(|&(gx, _)| gx)
+                .fold(pad_x, f32::max)
+                - pad_x
+        } else {
+            0.0
+        };
+        let max_half_w = self.w.iter().copied().fold(0.0f32, f32::max) * 0.5 + hub_bonus_x + extra_pair_x;
 
         for _ in 0..passes {
             self.sweep_order.sort_by(|&a, &b| {
@@ -985,8 +1042,17 @@ impl LayoutState {
                     }
                     let hj_x = if self.node_degree.get(j).copied().unwrap_or(0) >= 5 { hub_bonus_x } else { 0.0 };
                     let hj_y = if self.node_degree.get(j).copied().unwrap_or(0) >= 5 { hub_bonus_y } else { 0.0 };
-                    let min_x = (self.w[i] + self.w[j]) * 0.5 + pad_x + hi_x.max(hj_x);
-                    let min_y = (self.h[i] + self.h[j]) * 0.5 + pad_y + hi_y.max(hj_y);
+                    let (pair_px, pair_py) = if self.nested_compound && !self.labeled_pair_gaps.is_empty() {
+                        if let Some(&(gx, gy)) = self.labeled_pair_gaps.get(&(i.min(j), i.max(j))) {
+                            (gx.max(pad_x), gy.max(pad_y))
+                        } else {
+                            (pad_x, pad_y)
+                        }
+                    } else {
+                        (pad_x, pad_y)
+                    };
+                    let min_x = (self.w[i] + self.w[j]) * 0.5 + pair_px + hi_x.max(hj_x);
+                    let min_y = (self.h[i] + self.h[j]) * 0.5 + pair_py + hi_y.max(hj_y);
                     let dy = self.y[j] - self.y[i];
                     let ox = min_x - dx.abs();
                     let oy = min_y - dy.abs();

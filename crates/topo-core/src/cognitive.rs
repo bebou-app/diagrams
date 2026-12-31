@@ -140,11 +140,15 @@ pub struct CognitiveLoadReport {
     pub foreign_group_intrusions: usize,
     pub label_foreign_edge_overlap_count: usize,
     pub jump_on_border_count: usize,
+    pub edge_on_group_border_count: usize,
+    pub tight_inline_label_count: usize,
     pub digon_edge_pairs: Vec<(usize, usize)>,
     pub foreign_intrusion_edges: Vec<usize>,
     pub skim_edges: Vec<usize>,
     pub wrap_edges: Vec<usize>,
     pub label_overlap_edges: Vec<usize>,
+    pub border_hug_edges: Vec<usize>,
+    pub tight_label_edges: Vec<usize>,
     pub total_bends: usize,
     pub bends_per_edge: f32,
     pub max_bends_on_edge: usize,
@@ -978,6 +982,8 @@ pub fn analyze_cognitive_load(
     let mut foreign_intrusion_edges: Vec<usize> = Vec::new();
     let mut skim_edges: Vec<usize> = Vec::new();
     let mut wrap_edges: Vec<usize> = Vec::new();
+    let mut edge_on_group_border_count = 0usize;
+    let mut border_hug_edges: Vec<usize> = Vec::new();
     let mut avoidable_micro_step_count = 0usize;
     let mut port_slide_bend_savings = 0usize;
 
@@ -1169,6 +1175,45 @@ pub fn analyze_cognitive_load(
             own_box_wrap_count += 1;
             wrap_edges.push(eg.edge_idx);
         }
+        // Track edges running parallel within < 12 px of any group border for >= 20 px.
+        if r.is_ortho && !group_boxes.is_empty() {
+            let mut hug_len = 0.0f32;
+            for w in r.control_pts.windows(2) {
+                let (ax, ay) = w[0];
+                let (bx, by) = w[1];
+                let horiz = (ay - by).abs() < 1.5;
+                let vert = (ax - bx).abs() < 1.5;
+                if !horiz && !vert {
+                    continue;
+                }
+                for gb in &group_boxes {
+                    if gb.width() <= 0.0 || gb.height() <= 0.0 {
+                        continue;
+                    }
+                    if horiz {
+                        let d_b = (ay - gb.min_y).abs().min((ay - gb.max_y).abs());
+                        if d_b < 12.0 {
+                            let ov = bx.max(ax).min(gb.max_x) - bx.min(ax).max(gb.min_x);
+                            if ov > 0.0 {
+                                hug_len += ov;
+                            }
+                        }
+                    } else {
+                        let d_b = (ax - gb.min_x).abs().min((ax - gb.max_x).abs());
+                        if d_b < 12.0 {
+                            let ov = by.max(ay).min(gb.max_y) - by.min(ay).max(gb.min_y);
+                            if ov > 0.0 {
+                                hug_len += ov;
+                            }
+                        }
+                    }
+                }
+            }
+            if hug_len >= 20.0 {
+                edge_on_group_border_count += 1;
+                border_hug_edges.push(eg.edge_idx);
+            }
+        }
     }
     let min_edge_box_gap_px = min_edge_box_gap.is_finite().then_some(min_edge_box_gap);
 
@@ -1176,12 +1221,14 @@ pub fn analyze_cognitive_load(
     let edge_border_hug_frac = clamp01(total_border_hug_len / total_wire_len);
     let skim_frac = clamp01(edge_box_skim_count as f32 / e_count.max(1) as f32 * 1.4);
     let wrap_frac = clamp01(own_box_wrap_count as f32 / e_count.max(1) as f32 * 1.6);
+    let bdr_on_frac = clamp01(edge_on_group_border_count as f32 / e_count.max(1) as f32 * 1.5);
     let clearance = clamp01(
-        0.34 * edge_node_near_frac
-            + 0.20 * edge_border_hug_frac
-            + 0.16 * short_stub_frac
-            + 0.16 * skim_frac
-            + 0.14 * wrap_frac,
+        0.30 * edge_node_near_frac
+            + 0.18 * edge_border_hug_frac
+            + 0.14 * short_stub_frac
+            + 0.14 * skim_frac
+            + 0.12 * wrap_frac
+            + 0.12 * bdr_on_frac,
     );
 
     // 3. Crossings sub-score (Purchase 2002 + Huang et al. 2008/2014 + Cowan hotspot + digons + foreign intrusions).
@@ -1551,6 +1598,8 @@ pub fn analyze_cognitive_load(
     let mut border_straddle_count = 0usize;
     let mut label_foreign_edge_overlap_count = 0usize;
     let mut label_overlap_edges: Vec<usize> = Vec::new();
+    let mut tight_inline_label_count = 0usize;
+    let mut tight_label_edges: Vec<usize> = Vec::new();
     let mut min_pill_gap = f32::INFINITY;
 
     if label_count > 0 {
@@ -1595,6 +1644,42 @@ pub fn analyze_cognitive_load(
             let leader_len = dist_point_to_rect(lp.anchor_x, lp.anchor_y, lr);
             if leader_len > DETACHED_LEADER_PX {
                 detached_leader_count += 1;
+            } else if let Some(pos) = owner_pos {
+                // Check owning straight orthogonal segment leaves clear arrowhead/pill margin.
+                let re = &routed[pos];
+                if re.is_ortho && re.control_pts.len() >= 2 {
+                    let is_bidir = graph.edges.get(lp.edge_idx).is_some_and(|e| e.bidirectional);
+                    let margin = if is_bidir { 36.0 } else { 24.0 };
+                    let mut best_seg_slack = f32::INFINITY;
+                    let mut matched = false;
+                    for w in re.control_pts.windows(2) {
+                        let (ax, ay) = w[0];
+                        let (bx, by) = w[1];
+                        let horiz = (ay - by).abs() < 1.5;
+                        let on_seg = if horiz {
+                            (lp.anchor_y - ay).abs() < 3.0
+                                && lp.anchor_x >= ax.min(bx) - 2.0
+                                && lp.anchor_x <= ax.max(bx) + 2.0
+                        } else {
+                            (lp.anchor_x - ax).abs() < 3.0
+                                && lp.anchor_y >= ay.min(by) - 2.0
+                                && lp.anchor_y <= ay.max(by) + 2.0
+                        };
+                        if on_seg {
+                            matched = true;
+                            let slen = (bx - ax).hypot(by - ay);
+                            let span = if horiz { lp.w } else { lp.h };
+                            let slack = slen - (span + margin);
+                            if slack < best_seg_slack {
+                                best_seg_slack = slack;
+                            }
+                        }
+                    }
+                    if matched && best_seg_slack < 0.0 {
+                        tight_inline_label_count += 1;
+                        tight_label_edges.push(lp.edge_idx);
+                    }
+                }
             }
             if leader_len > 28.0 {
                 long_leader_count += 1;
@@ -1639,13 +1724,15 @@ pub fn analyze_cognitive_load(
         );
         let straddle_pen = clamp01(border_straddle_count as f32 / l_cnt * 2.0);
         let foreign_ov_pen = clamp01(label_foreign_edge_overlap_count as f32 / l_cnt * 4.0);
+        let tight_pen = clamp01(tight_inline_label_count as f32 / l_cnt * 2.5);
         let pill_gap_pen = min_pill_gap_px.map_or(0.0, |g| clamp01((14.0 - g) / 14.0));
         clamp01(
-            0.22 * amb_frac
-                + 0.30 * detached_frac
-                + 0.18 * foreign_ov_pen
-                + 0.10 * leader_pen
-                + 0.12 * straddle_pen
+            0.20 * amb_frac
+                + 0.28 * detached_frac
+                + 0.16 * foreign_ov_pen
+                + 0.10 * tight_pen
+                + 0.08 * leader_pen
+                + 0.10 * straddle_pen
                 + 0.08 * pill_gap_pen,
         )
     };
@@ -1838,11 +1925,15 @@ pub fn analyze_cognitive_load(
         foreign_group_intrusions,
         label_foreign_edge_overlap_count,
         jump_on_border_count,
+        edge_on_group_border_count,
+        tight_inline_label_count,
         digon_edge_pairs,
         foreign_intrusion_edges,
         skim_edges,
         wrap_edges,
         label_overlap_edges,
+        border_hug_edges,
+        tight_label_edges,
         total_bends,
         bends_per_edge,
         max_bends_on_edge,
@@ -2752,5 +2843,51 @@ mod tests {
         let r_bdr = analyze_cognitive_load(&g, &l_border, &routed, &good_lbl, &bounds);
         assert_eq!(r_bdr.jump_on_border_count, 1);
         assert_eq!(r_good.jump_on_border_count, 0);
+    }
+
+    #[test]
+    fn edge_on_group_border_and_tight_inline_label_metrics_fire() {
+        let mut g = make_graph(2, vec![(0, 1, "review")], Vec::new());
+        g.edges[0].bidirectional = true;
+        let l = make_layout(
+            &[(0.0, 0.0, 80.0, 40.0), (140.0, 0.0, 80.0, 40.0)],
+            vec![Rect::new(40.0, -60.0, 220.0, 80.0)],
+        );
+        let bounds = Rect::new(-80.0, -80.0, 260.0, 100.0);
+        // Tight horizontal bidirectional edge (60 px wire for 50 px pill -> slack -26 px < 0).
+        let routed_tight = vec![make_routed(
+            0,
+            Side::Right,
+            Side::Left,
+            true,
+            vec![(40.0, 0.0), (100.0, 0.0)],
+        )];
+        let lbl_tight = vec![LabelPlacement {
+            edge_idx: 0,
+            x: 70.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            anchor_x: 70.0,
+            anchor_y: 0.0,
+        }];
+        let r_tight = analyze_cognitive_load(&g, &l, &routed_tight, &lbl_tight, &bounds);
+        assert_eq!(r_tight.tight_inline_label_count, 1);
+
+        // Edge riding directly along vertical group border x = 40.0 for 120 px.
+        let l_bdr = make_layout(
+            &[(40.0, -100.0, 80.0, 40.0), (140.0, 80.0, 80.0, 40.0)],
+            vec![Rect::new(40.0, -40.0, 240.0, 140.0)],
+        );
+        let routed_bdr = vec![make_routed(
+            0,
+            Side::Bottom,
+            Side::Left,
+            true,
+            vec![(40.0, -80.0), (40.0, 80.0), (100.0, 80.0)],
+        )];
+        let r_bdr = analyze_cognitive_load(&g, &l_bdr, &routed_bdr, &[], &bounds);
+        assert_eq!(r_bdr.edge_on_group_border_count, 1);
+        assert_eq!(r_tight.edge_on_group_border_count, 0);
     }
 }

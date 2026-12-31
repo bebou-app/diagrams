@@ -570,3 +570,250 @@ upper.src_far2 -> target_hub: feed e
     assert_eq!(report.own_box_wrap_count, 0);
     assert_eq!(report.short_stub_count, 0);
 }
+
+/// Comment #0 (v5_r6): Converging loop + bypass + upper feeder on a hub's right face must
+/// not leave double-crossing digons or < 22 px micro-jogs.
+#[test]
+fn digon_and_micro_jog_on_hub_right_face_collapse_cleanly() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos top_loop: 120,0
+# @bebou pos mid_store: 160,120
+# @bebou pos side_hub: 320,260
+# @bebou pos main_hub: -120,280
+
+top_loop: Loop State
+mid_store: Archive Store
+side_hub: Producer Hub
+main_hub: Manager Hub
+
+top_loop -> main_hub: stage 1
+side_hub -> main_hub: ship
+main_hub -> mid_store: store
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert_eq!(
+        report.double_crossing_pairs, 0,
+        "expected 0 digons on hub right face, got {} ({:?})",
+        report.double_crossing_pairs, report.digon_edge_pairs
+    );
+    assert_eq!(report.micro_jog_count, 0, "expected 0 micro-jogs, got {}", report.micro_jog_count);
+    assert_eq!(report.short_stub_count, 0, "expected 0 short stubs, got {}", report.short_stub_count);
+}
+
+/// Comment #1 (v5_r6): An edge exiting a source node aligned above a child group's left
+/// border must not ride along or hug that dashed border stroke (< 12 px for >= 20 px).
+#[test]
+fn edge_never_rides_on_or_hugs_group_border_stroke() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou pos outer.upper: 0,0
+# @bebou pos outer.sub.inner: 180,260
+# @bebou pos outer.sub.sibling: 420,260
+
+outer: Workspace {
+  upper: Upper Hub
+  sub: Format Group {
+    inner: First Format
+    sibling: Second Format
+  }
+}
+
+outer.upper -> outer.sub.inner: 16:9
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert_eq!(
+        report.edge_on_group_border_count, 0,
+        "expected 0 edges riding on/hugging group border, got {} (edges={:?})",
+        report.edge_on_group_border_count, report.border_hug_edges
+    );
+}
+
+/// Comment #2 (v5_r6): Two stacked horizontal labeled pairs inside a nested compound group
+/// (with short `@bebou edge-length: 85`) must widen card gaps so both labels sit inline
+/// without dotted leaders or near-touching corners.
+#[test]
+fn intra_group_labeled_horizontal_edges_expand_gap_for_inline_pills() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou edge-length: 85
+
+root_a: Plugin Suite {
+  sub_ui: UI Group {
+    a1: Test Runner
+    a2: Visual Critic
+    b1: UX Mapper
+    b2: Blind Jury
+  }
+  sub_core: Core Group {
+    c1: Loop A
+    c2: Loop B
+  }
+}
+root_b: External A {
+  x1: Ext One
+  x2: Ext Two
+}
+root_c: External B {
+  y1: Ext Three
+  y2: Ext Four
+}
+root_d: External C {
+  z1: Ext Five
+  z2: Ext Six
+}
+root_e: External D {
+  w1: Ext Seven
+  w2: Ext Eight
+}
+root_f: External E {
+  v1: Ext Nine
+  v2: Ext Ten
+}
+root_g: External F {
+  u1: Ext Eleven
+  u2: Ext Twelve
+}
+root_h: External G {
+  t1: Ext Thirteen
+  t2: Ext Fourteen
+}
+root_i: External H {
+  s1: Ext Fifteen
+  s2: Ext Sixteen
+}
+
+root_a.sub_ui.a1 -> root_a.sub_ui.a2: motion check
+root_a.sub_ui.b1 -> root_a.sub_ui.b2: screens
+root_a.sub_core.c1 <-> root_a.sub_core.c2: audit
+root_a.sub_ui.a2 -> root_b.x1: call
+root_a.sub_ui.b2 -> root_c.y1: call
+root_a.sub_core.c1 -> root_d.z1: call
+root_a.sub_core.c2 -> root_e.w1: call
+root_b.x1 -> root_f.v1: sync
+root_c.y1 -> root_g.u1: sync
+root_d.z1 -> root_h.t1: sync
+root_e.w1 -> root_i.s1: sync
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+
+    assert_eq!(
+        report.detached_leader_count, 0,
+        "expected 0 detached leaders for intra-group horizontal labels, got {}",
+        report.detached_leader_count
+    );
+    assert!(
+        report.min_pill_gap_px.unwrap_or(99.0) >= 12.0,
+        "expected min_pill_gap_px >= 12.0, got {:?}",
+        report.min_pill_gap_px
+    );
+}
+
+/// Comment #3 (v5_r6): A bidirectional labeled edge inside a nested compound group must
+/// expand horizontal spacing so arrowheads never touch the pill badge.
+#[test]
+fn bidirectional_labeled_edge_leaves_clear_margin_around_pill_and_arrowheads() {
+    let src = r#"
+# @bebou routing: step
+# @bebou flow: free
+# @bebou edge-length: 85
+
+root_a: Plugin Suite {
+  sub_core: Core Group {
+    c1: Skill Loop
+    c2: Team Audit
+  }
+  sub_ui: UI Group {
+    u1: UI Node A
+    u2: UI Node B
+  }
+}
+root_b: External A {
+  x1: Ext One
+  x2: Ext Two
+}
+root_c: External B {
+  y1: Ext Three
+  y2: Ext Four
+}
+root_d: External C {
+  z1: Ext Five
+  z2: Ext Six
+}
+root_e: External D {
+  w1: Ext Seven
+  w2: Ext Eight
+}
+root_f: External E {
+  v1: Ext Nine
+  v2: Ext Ten
+}
+root_g: External F {
+  q1: Ext Eleven
+  q2: Ext Twelve
+}
+root_h: External G {
+  p1: Ext Thirteen
+  p2: Ext Fourteen
+}
+root_i: External H {
+  r1: Ext Fifteen
+  r2: Ext Sixteen
+}
+root_j: External I {
+  m1: Ext Seventeen
+  m2: Ext Eighteen
+}
+
+root_a.sub_core.c1 <-> root_a.sub_core.c2: review
+root_a.sub_ui.u1 -> root_a.sub_ui.u2: flow
+root_a.sub_core.c1 -> root_b.x1: ref
+root_a.sub_core.c2 -> root_c.y1: ref
+root_b.x2 -> root_d.z1: ref
+root_c.y2 -> root_e.w1: ref
+root_d.z2 -> root_f.v1: ref
+root_e.w2 -> root_g.q1: ref
+root_f.v2 -> root_h.p1: ref
+root_g.q2 -> root_i.r1: ref
+root_h.p2 -> root_j.m1: ref
+"#;
+    let eng = load_engine(src);
+    let report = eng.cognitive_load();
+    let (graph, layout, _, labels) = eng.inspect();
+    let ei = graph
+        .edges
+        .iter()
+        .position(|e| e.label == "review")
+        .unwrap();
+    let e = &graph.edges[ei];
+    let ra = layout.node_rect(e.from);
+    let rb = layout.node_rect(e.to);
+    let gap_x = (ra.min_x.max(rb.min_x) - ra.max_x.min(rb.max_x)).max(0.0);
+    let gap_y = (ra.min_y.max(rb.min_y) - ra.max_y.min(rb.max_y)).max(0.0);
+    let lp = labels.iter().find(|lp| lp.edge_idx == ei);
+    let (pill_w, pill_h) = lp.map(|p| (p.w, p.h)).unwrap_or((50.0, 20.0));
+    let (gap, req) = if gap_x >= gap_y {
+        (gap_x, pill_w + 36.0)
+    } else {
+        (gap_y, pill_h + 36.0)
+    };
+
+    assert_eq!(
+        report.tight_inline_label_count, 0,
+        "expected 0 tight inline labels, got {} (edges={:?}, gap_x={gap_x:.1}, gap_y={gap_y:.1}, pill={pill_w:.1}x{pill_h:.1})",
+        report.tight_inline_label_count, report.tight_label_edges
+    );
+    assert_eq!(report.detached_leader_count, 0);
+    assert!(
+        gap >= req,
+        "expected axis card gap >= {req:.1} for bidirectional pill, got {gap:.1} (gap_x={gap_x:.1}, gap_y={gap_y:.1})"
+    );
+}
