@@ -1732,7 +1732,16 @@ pub fn analyze_cognitive_load(
         + CLI_WEIGHTS[6] * density
         + CLI_WEIGHTS[7] * sprawl)
         .clamp(0.0, 100.0);
-    let band = cli_band(cli_score);
+    let mut band = cli_band(cli_score);
+    // Never label a diagram Airy/Clean when hard structural defects remain.
+    if (label_foreign_edge_overlap_count > 0
+        || double_crossing_pairs > 0
+        || foreign_group_intrusions > 0
+        || edge_box_occlusions >= 6)
+        && matches!(band, CognitiveLoadBand::Airy | CognitiveLoadBand::Clean)
+    {
+        band = CognitiveLoadBand::Moderate;
+    }
 
     // Rank top bottleneck edges (deterministic tie-break by edge_idx).
     let mut bottlenecks: Vec<EdgeBottleneck> = geoms

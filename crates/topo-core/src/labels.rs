@@ -76,6 +76,10 @@ pub fn solve_labels(
         .iter()
         .map(|r| r.expand(10.0, 12.0))
         .collect();
+    let cold_node_obs: Vec<Rect> = raw_nodes
+        .iter()
+        .map(|r| r.expand(6.5, 5.0))
+        .collect();
     let header_obs: Vec<Rect> = raw_headers
         .iter()
         .map(|h| h.expand(7.0, 6.0))
@@ -127,7 +131,7 @@ pub fn solve_labels(
         .collect();
 
     let mut hard_obs: Vec<Rect> = Vec::with_capacity(node_obs.len() + header_obs.len());
-    hard_obs.extend_from_slice(&node_obs);
+    hard_obs.extend_from_slice(if prev.is_empty() { &cold_node_obs } else { &node_obs });
     hard_obs.extend_from_slice(&header_obs);
 
     let mut prev_by_edge: Vec<Option<LabelPlacement>> = vec![None; m];
@@ -185,8 +189,8 @@ pub fn solve_labels(
         let area_w = if prev_lp.is_some() { 0.25 } else { 60.0 };
         let border_pen = if prev_lp.is_some() { 18.0 } else { 4800.0 };
         let cross_pen = if prev_lp.is_some() { 16.0 } else { 2800.0 };
-        let pill_pad_x = if prev_lp.is_none() { 8.5 } else { 7.0 };
-        let pill_pad_y = if prev_lp.is_none() { 6.5 } else { 5.5 };
+        let pill_pad_x = if prev_lp.is_none() { 5.0 } else { 7.0 };
+        let pill_pad_y = if prev_lp.is_none() { 3.0 } else { 5.5 };
         let sp_pt = edge.samples.first().copied().unwrap_or((0.0, 0.0));
         let tp_pt = edge.samples.last().copied().unwrap_or((0.0, 0.0));
         let avoid_hub_throat = prev_lp.is_none() && edge.total_len > 90.0;
@@ -206,7 +210,7 @@ pub fn solve_labels(
             let mut penalty_sum = 0.0f32;
             for &ob in nodes {
                 if padded.intersects(&ob) {
-                    penalty_sum += 20_000.0 + padded.overlap_area(&ob) * area_w;
+                    penalty_sum += 28_000.0 + padded.overlap_area(&ob) * area_w;
                 }
             }
             for &h in headers {
@@ -285,7 +289,7 @@ pub fn solve_labels(
                             && other.bounds.intersects(&tight_wire_rect)
                             && edge_crosses_rect(other, tight_wire_rect)
                         {
-                            penalty_sum += 16_000.0;
+                            penalty_sum += 24_000.0;
                         }
                     }
                 }
@@ -297,7 +301,7 @@ pub fn solve_labels(
                             && other.bounds.intersects(&tight_wire_rect)
                             && edge_crosses_rect(other, tight_wire_rect)
                         {
-                            penalty_sum += 16_000.0;
+                            penalty_sum += 24_000.0;
                         }
                     }
                 }
@@ -320,7 +324,8 @@ pub fn solve_labels(
                 if !(ti == 0 && oi == 0) && !culled_ready {
                     let env = edge.bounds.expand(lw * 0.5 + 36.0, lh * 0.5 + 36.0);
                     local_nodes.clear();
-                    for &ob in &node_obs {
+                    let obs_src = if prev_lp.is_none() { &cold_node_obs } else { &node_obs };
+                    for &ob in obs_src {
                         if ob.intersects(&env) {
                             local_nodes.push(ob);
                         }
@@ -358,7 +363,7 @@ pub fn solve_labels(
                 let (score, penalty_sum) = if culled_ready {
                     eval_candidate(cx, cy, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
                 } else {
-                    eval_candidate(cx, cy, pt, base_cost, best_score, &node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
+                    eval_candidate(cx, cy, pt, base_cost, best_score, if prev_lp.is_none() { &cold_node_obs } else { &node_obs }, &header_obs, &placed_rects, &layout.group_boxes, None)
                 };
 
                 if score < best_score {
@@ -408,10 +413,10 @@ pub fn solve_labels(
                 fit_segs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             }
             for (seg_len, a, b) in fit_segs {
-                let fracs: &[f32] = if seg_len >= 120.0 {
-                    &[0.50f32, 0.35, 0.65, 0.22, 0.78, 0.14, 0.86]
+                let fracs: &[f32] = if seg_len >= 90.0 {
+                    &[0.50f32, 0.35, 0.65, 0.25, 0.75, 0.16, 0.84, 0.10, 0.90, 0.06, 0.94]
                 } else {
-                    &[0.50f32, 0.35, 0.65]
+                    &[0.50f32, 0.35, 0.65, 0.20, 0.80, 0.12, 0.88]
                 };
                 for &frac in fracs {
                     let pt = (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac);
@@ -424,7 +429,7 @@ pub fn solve_labels(
                     let (score, _) = if culled_ready {
                         eval_candidate(pt.0, pt.1, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
                     } else {
-                        eval_candidate(pt.0, pt.1, pt, base_cost, best_score, &node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
+                        eval_candidate(pt.0, pt.1, pt, base_cost, best_score, &cold_node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
                     };
                     if score < best_score {
                         best_score = score;
@@ -490,7 +495,7 @@ pub fn solve_labels(
                         let (score, _) = if culled_ready {
                             eval_candidate(cx, cy, pt, base_cost, best_score, &local_nodes, &local_headers, &local_placed, &local_groups, Some(&local_edges))
                         } else {
-                            eval_candidate(cx, cy, pt, base_cost, best_score, &node_obs, &header_obs, &placed_rects, &layout.group_boxes, None)
+                            eval_candidate(cx, cy, pt, base_cost, best_score, if prev_lp.is_none() { &cold_node_obs } else { &node_obs }, &header_obs, &placed_rects, &layout.group_boxes, None)
                         };
                         if score < best_score {
                             best_score = score;
