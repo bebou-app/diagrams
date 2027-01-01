@@ -1,6 +1,6 @@
 {
   "name": "diagrams",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "Real-time force-directed architecture and technical diagram studio powered by Rust/WebAssembly.",
   "scripts": {

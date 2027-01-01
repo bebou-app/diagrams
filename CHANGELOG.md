@@ -4,6 +4,12 @@ All notable changes to Diagrams (`diagrams.bebou.app`) are documented in this fi
 
 ## [Unreleased]
 
+## [0.5.1] - 2027-01-01
+
+### Added
+- Added root MIT `LICENSE` file and bundled `LICENSE` in release tarballs (`.github/workflows/release.yml`).
+- Enabled `ffmpeg` on the CI deploy runner (`.github/workflows/deploy.yml`) so MP4/`ffprobe` integration tests run green in GitHub Actions.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
